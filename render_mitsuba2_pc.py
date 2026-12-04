@@ -5,7 +5,7 @@ import Imath
 from PIL import Image
 from plyfile import PlyData, PlyElement
 
-PATH_TO_MITSUBA2 = "/home/tolga/Codes/mitsuba2/build/dist/mitsuba"  # mitsuba exectuable
+PATH_TO_MITSUBA2 = "/Users/chrisizeh/Documents/PhD/venv/bin/mitsuba"  # mitsuba exectuable
 
 # replaced by command line arguments
 # PATH_TO_NPY = 'pcl_ex.npy' # the tensor to load
@@ -175,7 +175,7 @@ def main(argv):
     for pcli in range(0, pclTimeSize[0]):
         pcl = pclTime[pcli, :, :]
 
-        pcl = standardize_bbox(pcl, 2048)
+        pcl = standardize_bbox(pcl, pcl.shape[0])
         pcl = pcl[:, [2, 0, 1]]
         pcl[:, 0] *= -1
         pcl[:, 2] += 0.0125

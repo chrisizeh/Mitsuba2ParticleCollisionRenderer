@@ -32,3 +32,248 @@ python3.6 render_mitsuba2_pc.py chair.ply
 
 All the outputs including the resulting JPG files will be saved in the directory of the input point cloud. The intermediate EXR/XML files will remain in the folder and has to be removed by the user. 
 
+## ColliderML event renderer
+
+`render_colliderml_event.py` is the ColliderML-specific path for Mitsuba 3. It
+accepts calorimeter parquet directly, legacy `(N, 3)` arrays, and structured
+NumPy arrays containing fields such as `x`, `y`, `z`, `total_energy`,
+`detector`, `color_group`, and `source_class`. Use `--event-id` when reading a
+multi-event parquet.
+
+Unlike the generic object renderer, it keeps the detector origin and axis
+ratios, places the beam axis horizontally, and uses a fixed hit radius. Hits
+are batched as instances of a compact material palette, so batching changes
+neither coordinates nor hit count. All hits are kept by default; `--max-hits`
+enables reproducible energy-aware selection only when explicitly requested.
+The default color mode maps log energy to a continuous dark-blue-to-warm scale,
+and the default PNG background is white. Use `--background transparent`,
+`--background charcoal`, or `--background black` for other presentation needs.
+Each camera automatically receives an aspect ratio fitted to its projected hit
+bounds; `--fixed-aspect` restores the exact `--width` by `--height` dimensions.
+The `endcap-positive` and `endcap-negative` cameras use mirrored elevated,
+three-quarter views from beyond the selected endcap, looking inward toward the
+detector midpoint. The camera changes, but all event hits remain in both scenes;
+use `--camera endcaps` to render both directions.
+
+Tracker hits can be added as a second layer with `--tracker-hits`. Parquet
+inputs are filtered to the calorimeter event ID, use the same spatial transform,
+and are shown as smaller, partially translucent gray hits. Both layers still
+use batched Mitsuba instances. Adjust the transparency with `--tracker-opacity`
+if needed.
+
+Use `tune_colliderml_camera.py` to choose an endcap direction interactively
+without waiting for Mitsuba. The red cross marks the fixed detector origin at
+`(0, 0, 0)`. Drag the point cloud or use the angle, distance, and movable root
+controls, then click **Print view** (or press `p`) and report the resulting
+`CAMERA_VIEW` line. It includes the root and computed camera position. Both
+endcap presets retain every calorimeter and tracker hit. The plotting viewport
+defaults to `16:9`; use the live `21:9`, `16:9`, `3:2`, `4:3`, and `1:1`
+buttons or pass a custom ratio when preparing a view. This changes the camera
+viewport and horizontal field of view, not merely the outer application window.
+The preview projects hits with the same camera position, target, global up
+vector, vertical FOV, near/far clipping, and film aspect as Mitsuba. Preview
+marker sizes also follow the renderer's fixed sphere radii and camera depth, so
+framing and relative scale match; only Mitsuba lighting, materials, floor, and
+shadows are absent from the interactive view.
+The **Beam roll (point z)** control rotates the hits around the detector point
+cloud's physical `z` axis (the beam line) without moving the camera. The
+renderer displays point coordinates as `(z, x, y)`, so beam roll rotates the
+displayed hit `y/z` coordinates around displayed `x`. Camera elevation is fixed
+at zero so the camera remains in the plane through the detector origin.
+Azimuth and horizontal freehand dragging orbit within that plane; beam roll
+independently turns the event around its physical `z` axis.
+The **Name** field automatically describes the visible content, for example
+`event_15_truth_root_444_gen2_selected_only`. It follows changes to the color
+mode, detector or root selection, tree depth, and gray-hit visibility until you
+type a custom name. Click **Low 64 spp** for a quick preview or **High 256 spp**
+for the final-quality render. Both buttons preserve the current root, camera
+position, and aspect ratio, include tracker hits when loaded, and save separate
+`_spp64.png` and `_spp256.png` files into
+`Mitsuba2PointCloudRenderer/mitsuba_preview` by default. Change that location
+with `--mitsuba-output-dir`; output height can be set with `--mitsuba-height`. The
+tuner and its Mitsuba renders use a fixed `60` degree vertical field of view.
+The Matplotlib figure-save toolbar is disabled so the tool cannot accidentally
+save its own interface instead of the Mitsuba image. Press `s` for 64 spp;
+`Ctrl+S` or `Cmd+S` renders at 256 spp.
+
+Use the live **Energy** and **Time** controls to recolor both the preview and the
+next Mitsuba render. Calorimeter time is the earliest value in each cell's
+`contrib_times`, matching ColliderML's existing detector analysis; tracker hits
+use their scalar `time` field. Time colors share one robust log-scaled range
+across both layers, and hits without timing remain visible in gray. Start in a
+particular mode with `--color-by energy` or `--color-by time`.
+In Energy mode, the **Energy IDs** checkboxes choose which calorimeter detector
+IDs receive the energy palette. Unchecked calorimeter hits remain in the scene
+with the same smaller, translucent gray styling as tracker hits. The current
+selection is also applied to renders started with the 64 spp and 256 spp
+buttons. For direct rendering, pass IDs with `--energy-detectors 9 11 14`;
+passing `--energy-detectors` without IDs grays every calorimeter hit.
+
+Add the event's particle parquet with `--particles` to enable **Truth** mode.
+The renderer applies ColliderML's `assign_primary_ancestor` to obtain the
+highest available stored ancestor for every contributing particle. Each
+calorimeter cell is assigned to the ancestor with the largest summed
+contribution energy, while tracker hits are assigned through their scalar
+`particle_id`. The **Primary roots** dropdown always lists the leading primary
+ancestors by assigned calorimeter energy, including ancestor ID and PDG ID.
+Hits outside the selected roots remain gray. The dropdown shows 12 entries by
+default; change this with `--truth-options`. Direct renders accept selected
+roots through `--truth-roots 444 575 622` (`--truth-ids` remains an alias).
+Clear **Show gray hits** to display only hits belonging to the selected roots.
+The same setting is applied to saved Mitsuba renders, where hidden hits are
+removed from the scene entirely. For direct rendering, use
+`--no-show-gray-points`.
+
+Use the **Tree depth** control to choose the truth hierarchy level using the
+same convention as ColliderML's ancestry plot: `Root` is depth 0, `Gen 1` is
+the root's children, `Gen 2` its grandchildren, and so on. Branches shorter
+than the chosen depth remain at their deepest available particle. The highest
+event depth is labeled `Direct`. The root selection stays fixed while moving
+through the tree: at depth 0 each selected root has one color, at depth 1 its
+children receive separate colors, and at depth 2 its grandchildren receive
+separate colors. This makes the selected primary particle's splitting visible
+without mixing in high-energy particles from unrelated roots. At every split,
+the child branch with the largest assigned calorimeter energy retains its
+parent's color; smaller siblings receive new colors. The branch weights come
+from each hit's fixed dominant direct truth particle, so colors do not reshuffle
+when moving to a deeper generation. Start at a
+specific level with `--truth-depth 2`; the selected depth and roots are also
+forwarded to saved Mitsuba renders. `--no-primary-ancestors` remains available
+as a shortcut for starting at the direct-particle level.
+
+```bash
+../venv/bin/python tune_colliderml_camera.py CALO_HITS.parquet \
+  --particles PARTICLES.parquet --tracker-hits TRACKER_HITS.parquet \
+  --event-id 15 --color-by truth --truth-roots 444 --truth-depth 2
+```
+
+Timed tracker hits later than the event's latest calorimeter cell time are
+removed by default in both the tuner and the saved Mitsuba render. Untimed hits
+remain visible. Use `--no-trim-tracker-after-calo` to compare against the
+unfiltered tracker layer. The cutoff requires a calorimeter input containing
+timing, so use the calorimeter parquet directly; legacy NumPy point clouds
+without time fields are left untrimmed and report that the cutoff is unavailable.
+
+```bash
+../venv/bin/python tune_colliderml_camera.py EVENT.npy \
+  --tracker-hits TRACKER_HITS.parquet --preset positive
+```
+
+For energy coloring directly from the source tables:
+
+```bash
+../venv/bin/python tune_colliderml_camera.py CALO_HITS.parquet \
+  --event-id 15 --tracker-hits TRACKER_HITS.parquet
+```
+
+Render a printed tuner view directly with Mitsuba by passing its `position` and
+`root` as the custom camera position and target. Set `--width` and `--height`
+to the reported aspect ratio:
+
+```bash
+../venv/bin/python render_colliderml_event.py EVENT.npy \
+  --tracker-hits TRACKER_HITS.parquet --camera custom \
+  --camera-position 1.2873 -0.2314 0.0479 \
+  --camera-target 0.5892 0.0008 0.0000 \
+  --camera-fov 60 --width 1600 --height 900
+```
+
+Use `--camera custom-pair` with the same arguments to render both endcaps. The
+negative view is mirrored exactly along the beam axis: only the normalized
+display `x` coordinate of the camera position and root is sign-flipped.
+
+The default presentation uses the professor-style glossy white floor, large
+area light, soft shadows, diffuse hit materials, Gaussian filtering, direct
+sRGB conversion, and the faster 64-sample preview setting. Use `--spp 256` for
+final output and `--no-ground-shadow` for an unframed render, including future
+endcap-specific work.
+For white-background views, the renderer feathers the bright neutral floor into
+the background by default while preserving hits and local cast shadows. Use
+`--no-soft-floor-transition` only when the literal floor boundary is wanted.
+
+```bash
+../venv/bin/python render_colliderml_event.py \
+  ../ColliderML/outputs/ttbar_pu0_calo_event_99_truth_all_detectors_point_cloud.npy \
+  --output ../ColliderML/outputs/ttbar_pu0_calo_event_99_mitsuba.png \
+  --camera all
+```
+
+Add the corresponding tracker hits directly from the ColliderML parquet:
+
+```bash
+../venv/bin/python render_colliderml_event.py \
+  ../ColliderML/outputs/ttbar_pu0_calo_event_99_truth_all_detectors_point_cloud.npy \
+  --tracker-hits ../ColliderML/data/sample/ttbar_pu0/tracker_hits/tracker_hits.events0-99.parquet \
+  --output ../ColliderML/outputs/ttbar_pu0_event_99_with_tracker.png \
+  --camera overall --background white
+```
+
+Useful presentation variants:
+
+```bash
+# Truth ancestry colors and a side-on detector view
+../venv/bin/python render_colliderml_event.py EVENT.npy \
+  --color-by truth --camera side
+
+# Energy colors and one angled, inward-looking endcap view
+../venv/bin/python render_colliderml_event.py EVENT.npy \
+  --color-by energy --camera endcap-positive
+
+# Perspective view grounded with soft cast shadows
+../venv/bin/python render_colliderml_event.py EVENT.npy \
+  --camera perspective --ground-shadow --spp 256
+
+# Dark presentation background or an optional energy legend
+../venv/bin/python render_colliderml_event.py EVENT.npy \
+  --background charcoal --legend
+
+# Fast preview
+../venv/bin/python render_colliderml_event.py EVENT.npy \
+  --max-hits 1500 --width 960 --height 600 --spp 16
+```
+
+Render a time-reveal video by adding `--video-output`. The camera stays fixed at
+your supplied position and target. Hits appear at their recorded timestamps and
+remain visible; the event clock advances linearly from the earliest valid time
+to the latest. This keeps the usual complete-event still PNG and also writes
+numbered video frames plus an MP4:
+
+```bash
+../venv/bin/python render_colliderml_event.py EVENT.npy \
+  --output mitsuba_preview/event_preview.png \
+  --camera custom \
+  --camera-position 1.2873 -0.2314 0.0479 \
+  --camera-target 0.5892 0.0008 0.0000 \
+  --video-output mitsuba_preview/event_time.mp4 \
+  --video-frames 120 --video-fps 24 --spp 64
+```
+
+At 24 fps, 120 frames produce a five-second video. Hits with equal timestamps
+appear together. Calorimeter cells use their earliest contribution time, and
+tracker hits use their scalar time. NumPy inputs accept `time` or `t` fields.
+Hits without valid timing remain visible as context throughout the video;
+inputs with no valid timestamps cannot produce a time-reveal video. Colors are
+fixed from the complete event, independent of the reveal clock. Framing, image
+dimensions, and floor position stay fixed throughout.
+
+Add `--video-visible-frames 10` to keep each timed hit visible for ten video
+frames, including the frame where it first appears, before removing it. At
+24 fps this is approximately 0.42 seconds. The default value, `0`, keeps hits
+visible indefinitely. Untimed context hits remain visible throughout, and the
+complete-event still PNG is unaffected. The video still has `--video-frames`
+frames, so hits arriving near its end may remain visible until the video ends.
+
+You can also use a single camera preset such as `--camera side`. Supplying both
+`--camera-position` and `--camera-target` selects the custom camera when using
+the default camera setting. Multiple-view modes require separate video runs.
+
+For a quicker draft, reduce `--video-frames`, `--spp`, or the image size:
+
+```bash
+../venv/bin/python render_colliderml_event.py EVENT.npy \
+  --camera custom \
+  --camera-position 1.2873 -0.2314 0.0479 \
+  --camera-target 0.5892 0.0008 0.0000 \
+  --video-output mitsuba_preview/event_time_draft.mp4 \
+  --video-frames 24 --video-fps 12 --width 960 --height 600 --spp 16
+```
