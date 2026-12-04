@@ -1,36 +1,75 @@
-# Multiple Point Cloud Renderer using Mitsuba 2
+# Mitsuba2ParticleCollisionRenderer
 
-Calling the script **render_mitsuba2_pc.py** automatically performs the following in order:
+Render particle-collision events as 3D calorimeter and tracker hit clouds, with
+energy, timing, and particle-truth coloring, interactive camera controls, and
+time-reveal videos.
 
-  1. generates an XML file, which describes a 3D scene in the format used by Mitsuba. 
-  2. calls Mitsuba2 to render the point cloud into an EXR
-  3. processes the EXR into a jpg file.
-  4. iterates for multiple point clouds present in the tensor (.npy)
-  
-It could process both plys and npy. The script is heavily inspired by [PointFlow renderer](https://github.com/zekunhao1995/PointFlowRenderer) and here is how the outputs can look like:
+This project extends [Tolga Birdal's Mitsuba2PointCloudRenderer](https://github.com/tolgabirdal/Mitsuba2PointCloudRenderer).
+The collision renderer uses **Mitsuba 3**; the original Mitsuba 2 object-rendering
+scripts are retained for compatibility. The repository name reflects that origin.
 
-![mitsuba rendering](mitsuba_git.png)
+## Example renders
 
-## Dependencies
-* Python 3.6
-* [Mitsuba 2](http://www.mitsuba-renderer.org/)
-* Used python packages for 'render_mitsuba2_pc' : OpenEXR, Imath, PIL
+### Energy
 
-Ensure that Mitsuba 2 can be called as 'mitsuba' by following the [instructions here](https://mitsuba2.readthedocs.io/en/latest/src/getting_started/compiling.html#linux).
-Also make sure that the 'PATH_TO_MITSUBA2' in the code is replaced by the path to your local 'mitsuba' file.
+![Collision event 15 colored by energy, with gray tracker hits](docs/images/collision-energy.png)
 
-## Instructions
+Event 15 with calorimeter hits colored by energy and tracker hits in gray (256 samples per pixel).
 
-Replace 'PATH_TO_MITSUBA2' in the 'render_mitsuba2_pc.py' with the path to your local 'mitsuba' file. Then call:
+### Hit timing
+
+![Collision event 15 colored by hit time](docs/images/collision-time.png)
+
+The same event view colored by hit time (256 samples per pixel).
+
+### Particle truth
+
+![Selected particle ancestry groups in event 15, with other hits in gray](docs/images/collision-truth.png)
+
+Selected primary ancestry groups in event 15 receive distinct colors; other hits
+remain gray (256 samples per pixel). This example uses a different camera view.
+These are saved renderer outputs, not schematic illustrations.
+
+## Setup
+
+Use Python 3.10 or newer for the collision renderer and camera tuner.
+
 ```bash
-# Render a single or multiple JPG file(s) as:
-python3.6 render_mitsuba2_pc.py chair.npy
-
-# It could also render a ply file
-python3.6 render_mitsuba2_pc.py chair.ply
+git clone https://github.com/chrisizeh/Mitsuba2ParticleCollisionRenderer.git
+cd Mitsuba2ParticleCollisionRenderer
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install numpy Pillow OpenEXR mitsuba matplotlib polars
 ```
 
-All the outputs including the resulting JPG files will be saved in the directory of the input point cloud. The intermediate EXR/XML files will remain in the folder and has to be removed by the user. 
+Particle ancestry coloring with `--particles` additionally requires ColliderML
+and its `colliderml.physics.assign_primary_ancestor` helper in the active Python
+environment. MP4 output requires `ffmpeg` on `PATH`. The optional
+`convert_histo.py` ROOT conversion script also requires `awkward` and `uproot`;
+edit its input and output paths for your data.
+
+## Quick start
+
+Replace the uppercase filenames with your event files. Event data is not bundled.
+
+```bash
+# Render a calorimeter event with its tracker hits.
+python render_colliderml_event.py CALO_HITS.parquet \
+  --event-id 15 --tracker-hits TRACKER_HITS.parquet \
+  --color-by energy --camera overall --spp 256 \
+  --output mitsuba_preview/collision_energy.png
+
+# Choose a camera interactively, then render from the tuner.
+python tune_colliderml_camera.py CALO_HITS.parquet \
+  --event-id 15 --tracker-hits TRACKER_HITS.parquet
+
+# Inspect all rendering options.
+python render_colliderml_event.py --help
+```
+
+Generated renders, scene XML files, and video frames stay in the ignored
+`mitsuba_preview/` directory. The curated examples above are tracked in
+`docs/images/`.
 
 ## ColliderML event renderer
 
@@ -89,7 +128,7 @@ type a custom name. Click **Low 64 spp** for a quick preview or **High 256 spp**
 for the final-quality render. Both buttons preserve the current root, camera
 position, and aspect ratio, include tracker hits when loaded, and save separate
 `_spp64.png` and `_spp256.png` files into
-`Mitsuba2PointCloudRenderer/mitsuba_preview` by default. Change that location
+`mitsuba_preview/` by default. Change that location
 with `--mitsuba-output-dir`; output height can be set with `--mitsuba-height`. The
 tuner and its Mitsuba renders use a fixed `60` degree vertical field of view.
 The Matplotlib figure-save toolbar is disabled so the tool cannot accidentally
@@ -142,7 +181,7 @@ forwarded to saved Mitsuba renders. `--no-primary-ancestors` remains available
 as a shortcut for starting at the direct-particle level.
 
 ```bash
-../venv/bin/python tune_colliderml_camera.py CALO_HITS.parquet \
+python tune_colliderml_camera.py CALO_HITS.parquet \
   --particles PARTICLES.parquet --tracker-hits TRACKER_HITS.parquet \
   --event-id 15 --color-by truth --truth-roots 444 --truth-depth 2
 ```
@@ -155,14 +194,14 @@ timing, so use the calorimeter parquet directly; legacy NumPy point clouds
 without time fields are left untrimmed and report that the cutoff is unavailable.
 
 ```bash
-../venv/bin/python tune_colliderml_camera.py EVENT.npy \
+python tune_colliderml_camera.py EVENT.npy \
   --tracker-hits TRACKER_HITS.parquet --preset positive
 ```
 
 For energy coloring directly from the source tables:
 
 ```bash
-../venv/bin/python tune_colliderml_camera.py CALO_HITS.parquet \
+python tune_colliderml_camera.py CALO_HITS.parquet \
   --event-id 15 --tracker-hits TRACKER_HITS.parquet
 ```
 
@@ -171,7 +210,7 @@ Render a printed tuner view directly with Mitsuba by passing its `position` and
 to the reported aspect ratio:
 
 ```bash
-../venv/bin/python render_colliderml_event.py EVENT.npy \
+python render_colliderml_event.py EVENT.npy \
   --tracker-hits TRACKER_HITS.parquet --camera custom \
   --camera-position 1.2873 -0.2314 0.0479 \
   --camera-target 0.5892 0.0008 0.0000 \
@@ -182,7 +221,7 @@ Use `--camera custom-pair` with the same arguments to render both endcaps. The
 negative view is mirrored exactly along the beam axis: only the normalized
 display `x` coordinate of the camera position and root is sign-flipped.
 
-The default presentation uses the professor-style glossy white floor, large
+The default presentation uses the glossy white floor, large
 area light, soft shadows, diffuse hit materials, Gaussian filtering, direct
 sRGB conversion, and the faster 64-sample preview setting. Use `--spp 256` for
 final output and `--no-ground-shadow` for an unframed render, including future
@@ -192,7 +231,7 @@ the background by default while preserving hits and local cast shadows. Use
 `--no-soft-floor-transition` only when the literal floor boundary is wanted.
 
 ```bash
-../venv/bin/python render_colliderml_event.py \
+python render_colliderml_event.py \
   ../ColliderML/outputs/ttbar_pu0_calo_event_99_truth_all_detectors_point_cloud.npy \
   --output ../ColliderML/outputs/ttbar_pu0_calo_event_99_mitsuba.png \
   --camera all
@@ -201,7 +240,7 @@ the background by default while preserving hits and local cast shadows. Use
 Add the corresponding tracker hits directly from the ColliderML parquet:
 
 ```bash
-../venv/bin/python render_colliderml_event.py \
+python render_colliderml_event.py \
   ../ColliderML/outputs/ttbar_pu0_calo_event_99_truth_all_detectors_point_cloud.npy \
   --tracker-hits ../ColliderML/data/sample/ttbar_pu0/tracker_hits/tracker_hits.events0-99.parquet \
   --output ../ColliderML/outputs/ttbar_pu0_event_99_with_tracker.png \
@@ -212,23 +251,23 @@ Useful presentation variants:
 
 ```bash
 # Truth ancestry colors and a side-on detector view
-../venv/bin/python render_colliderml_event.py EVENT.npy \
+python render_colliderml_event.py EVENT.npy \
   --color-by truth --camera side
 
 # Energy colors and one angled, inward-looking endcap view
-../venv/bin/python render_colliderml_event.py EVENT.npy \
+python render_colliderml_event.py EVENT.npy \
   --color-by energy --camera endcap-positive
 
 # Perspective view grounded with soft cast shadows
-../venv/bin/python render_colliderml_event.py EVENT.npy \
+python render_colliderml_event.py EVENT.npy \
   --camera perspective --ground-shadow --spp 256
 
 # Dark presentation background or an optional energy legend
-../venv/bin/python render_colliderml_event.py EVENT.npy \
+python render_colliderml_event.py EVENT.npy \
   --background charcoal --legend
 
 # Fast preview
-../venv/bin/python render_colliderml_event.py EVENT.npy \
+python render_colliderml_event.py EVENT.npy \
   --max-hits 1500 --width 960 --height 600 --spp 16
 ```
 
@@ -239,7 +278,7 @@ to the latest. This keeps the usual complete-event still PNG and also writes
 numbered video frames plus an MP4:
 
 ```bash
-../venv/bin/python render_colliderml_event.py EVENT.npy \
+python render_colliderml_event.py EVENT.npy \
   --output mitsuba_preview/event_preview.png \
   --camera custom \
   --camera-position 1.2873 -0.2314 0.0479 \
@@ -270,10 +309,56 @@ the default camera setting. Multiple-view modes require separate video runs.
 For a quicker draft, reduce `--video-frames`, `--spp`, or the image size:
 
 ```bash
-../venv/bin/python render_colliderml_event.py EVENT.npy \
+python render_colliderml_event.py EVENT.npy \
   --camera custom \
   --camera-position 1.2873 -0.2314 0.0479 \
   --camera-target 0.5892 0.0008 0.0000 \
   --video-output mitsuba_preview/event_time_draft.mp4 \
   --video-frames 24 --video-fps 12 --width 960 --height 600 --spp 16
 ```
+
+## Legacy Mitsuba 2 point-cloud renderer
+
+Calling the script **render_mitsuba2_pc.py** automatically performs the following in order:
+
+  1. generates an XML file, which describes a 3D scene in the format used by Mitsuba.
+  2. calls Mitsuba2 to render the point cloud into an EXR
+  3. processes the EXR into a jpg file.
+  4. iterates for multiple point clouds present in the tensor (.npy)
+
+It could process both plys and npy. The script is heavily inspired by [PointFlow renderer](https://github.com/zekunhao1995/PointFlowRenderer) and remains available for generic object point clouds:
+
+
+### Legacy dependencies
+* Python 3.6
+* [Mitsuba 2](http://www.mitsuba-renderer.org/)
+* Used python packages for 'render_mitsuba2_pc' : OpenEXR, Imath, PIL
+
+Ensure that Mitsuba 2 can be called as 'mitsuba' by following the [instructions here](https://mitsuba2.readthedocs.io/en/latest/src/getting_started/compiling.html#linux).
+Also make sure that the 'PATH_TO_MITSUBA2' in the code is replaced by the path to your local 'mitsuba' file.
+
+### Legacy instructions
+
+Replace 'PATH_TO_MITSUBA2' in the 'render_mitsuba2_pc.py' with the path to your local 'mitsuba' file. Then call:
+```bash
+# Render a single or multiple JPG file(s) as:
+python3.6 render_mitsuba2_pc.py chair.npy
+
+# It could also render a ply file
+python3.6 render_mitsuba2_pc.py chair.ply
+```
+
+All the outputs including the resulting JPG files will be saved in the directory of the input point cloud. The intermediate EXR/XML files will remain in the folder and has to be removed by the user.
+
+
+## Validation
+
+```bash
+python -m unittest test_time_video
+```
+
+## Attribution and license
+
+The original point-cloud renderer was inspired by the
+[PointFlow renderer](https://github.com/zekunhao1995/PointFlowRenderer).
+Original project history and the [license](LICENSE) are preserved in this fork.
