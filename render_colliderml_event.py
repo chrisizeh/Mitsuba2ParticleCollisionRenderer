@@ -13,7 +13,7 @@ import argparse
 import colorsys
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
@@ -104,6 +104,8 @@ class TruthCatalog:
     particle_energy: dict[int, float]
     max_depth: int
     truth_depth: int
+    particle_vertices: dict[int, tuple[float, float, float]] = field(default_factory=dict)
+    particle_times: dict[int, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -184,6 +186,11 @@ def parse_args() -> argparse.Namespace:
         default=0,
         help="Maximum rendered hits; 0 keeps every hit",
     )
+    parser.add_argument("--particle-lines", action="store_true",
+                        help="Overlay approximate time-ordered particle paths and ancestry links")
+    parser.add_argument("--lines-only", action="store_true", help="Draw particle lines without hit spheres (requires --particle-lines)")
+    parser.add_argument("--line-radius", type=float, default=0.0007,
+                        help="Particle-line radius in normalized detector coordinates")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument(
         "--radius",
@@ -339,7 +346,7 @@ def load_truth_catalog(
         raise ValueError(f"Particle parquet is missing fields: {', '.join(missing)}")
     selected = [
         name
-        for name in ("particle_id", "parent_id", "pdg_id", "energy")
+        for name in ("particle_id", "parent_id", "pdg_id", "energy", "vx", "vy", "vz", "time")
         if name in available
     ]
     event = (
@@ -410,6 +417,11 @@ def load_truth_catalog(
         particle_energy=particle_energy,
         max_depth=max((len(path) - 1 for path in particle_paths.values()), default=0),
         truth_depth=0,
+        particle_vertices={pid: tuple(float(row[k]) for k in ("vx", "vy", "vz"))
+                           for pid, row in particle_rows.items()
+                           if all(row.get(k) is not None for k in ("vx", "vy", "vz"))},
+        particle_times={pid: float(row["time"]) for pid, row in particle_rows.items()
+                        if row.get("time") is not None},
     )
     requested_depth = truth_depth
     if requested_depth is None:
@@ -438,6 +450,8 @@ def truth_catalog_at_depth(catalog: TruthCatalog, depth: int) -> TruthCatalog:
             group_id: catalog.particle_energy.get(group_id, 0.0) for group_id in group_ids
         },
         particle_paths=catalog.particle_paths,
+        particle_vertices=catalog.particle_vertices,
+        particle_times=catalog.particle_times,
         particle_pdg_id=catalog.particle_pdg_id,
         particle_energy=catalog.particle_energy,
         max_depth=catalog.max_depth,
@@ -1223,6 +1237,88 @@ def scene_frame_scale(xyz: np.ndarray) -> float:
     return max(0.36, float(np.max(np.ptp(xyz, axis=0))) * 0.68)
 
 
+def particle_line_edges(
+    xyz: np.ndarray,
+    particle_ids: np.ndarray,
+    time: np.ndarray,
+    catalog: TruthCatalog,
+) -> np.ndarray:
+    """Approximate paths through timed hits, with inferred ancestry connections.
+
+    Untimed/unassigned hits stay as points. Missing stored generations may be
+    bridged to the nearest available ancestor with a preceding hit. These are
+    detector-sampled paths, not simulated trajectories or interaction vertices.
+    """
+    valid = valid_time_mask(time, len(xyz)) & (particle_ids >= 0)
+    groups: dict[int, np.ndarray] = {}
+    indices = np.flatnonzero(valid)
+    # Sort once, then split by particle (stable ties retain input order).
+    indices = indices[np.lexsort((indices, time[indices], particle_ids[indices]))]
+    if len(indices):
+        for group in np.split(indices, np.flatnonzero(np.diff(particle_ids[indices])) + 1):
+            groups[int(particle_ids[group[0]])] = group
+    edges: list[tuple[int, int]] = []
+    for particle, hits in groups.items():
+        edges.extend(zip(hits[:-1], hits[1:]))
+        first = hits[0]
+        for ancestor in reversed(catalog.particle_paths.get(particle, ())[:-1]):
+            candidates = groups.get(ancestor)
+            if candidates is None:
+                continue
+            candidates = candidates[time[candidates] <= time[first]]
+            if not len(candidates):
+                continue
+            nearest = candidates[np.argmin(np.sum((xyz[candidates] - xyz[first]) ** 2, axis=1))]
+            edges.append((nearest, first))
+            break
+    result = np.asarray(edges, dtype=np.int64).reshape(-1, 2)
+    if len(result):
+        result = result[np.linalg.norm(xyz[result[:, 0]] - xyz[result[:, 1]], axis=1) > 1e-12]
+    return result
+
+
+def connected_particle_tree(xyz, particle_ids, time, colors, catalog, scale, beam_roll):
+    """Insert shared production vertices so every represented ancestry is connected."""
+    groups = {}
+    for index, pid in enumerate(particle_ids):
+        if int(pid) in catalog.particle_paths:
+            groups.setdefault(int(pid), []).append(index)
+    needed = set()
+    for pid in groups:
+        needed.update(catalog.particle_paths[pid])
+    ordered = sorted(needed)
+    if not ordered or any(pid not in catalog.particle_vertices for pid in ordered):
+        raise ValueError("Connected particle lines require production vertices for every stored ancestor")
+    vertices = np.asarray([catalog.particle_vertices[pid] for pid in ordered])
+    if not np.isfinite(vertices).all():
+        raise ValueError("Particle production vertices must be finite")
+    vertices = rotate_around_beam_axis(display_coordinates(vertices, scale), beam_roll)
+    node = {pid: len(xyz) + i for i, pid in enumerate(ordered)}
+    vertex_colors = {}
+    for pid, hits in groups.items():
+        for ancestor in catalog.particle_paths[pid]:
+            vertex_colors.setdefault(ancestor, colors[hits[0]])
+    all_xyz = np.vstack((xyz, vertices))
+    all_colors = np.vstack((colors, [vertex_colors[pid] for pid in ordered]))
+    all_time = np.concatenate((time, [catalog.particle_times.get(pid, np.nan) for pid in ordered]))
+    children = {}
+    for pid in ordered:
+        path = catalog.particle_paths.get(pid, (pid,))
+        if len(path) > 1:
+            children.setdefault(path[-2], []).append(pid)
+    edges = []
+    for pid in ordered:
+        # A child's production vertex is part of both its parent's path and its own.
+        samples = groups.get(pid, []) + [node[child] for child in children.get(pid, [])]
+        samples.sort(key=lambda i: (all_time[i] if np.isfinite(all_time[i]) else np.inf, i))
+        path_nodes = [node[pid]] + samples
+        edges.extend(zip(path_nodes[:-1], path_nodes[1:]))
+    edges = np.asarray(edges, dtype=np.int64).reshape(-1, 2)
+    # Coincident vertices remain shared geometrically, without degenerate cylinders.
+    edges = edges[np.linalg.norm(all_xyz[edges[:, 0]] - all_xyz[edges[:, 1]], axis=1) > 1e-12]
+    return all_xyz, all_time, all_colors, edges
+
+
 def make_scene_xml(
     xyz: np.ndarray,
     colors: np.ndarray,
@@ -1242,6 +1338,9 @@ def make_scene_xml(
     custom_camera_target: np.ndarray | None = None,
     custom_camera_fov: float = 60.0,
     scene_bounds: np.ndarray | None = None,
+    line_edges: np.ndarray | None = None,
+    line_radius: float = 0.0007,
+    show_points: bool = True,
 ) -> str:
     if zoom <= 0:
         raise ValueError("--zoom must be positive")
@@ -1254,6 +1353,8 @@ def make_scene_xml(
     if np.any((opacities < 0) | (opacities > 1)):
         raise ValueError("Hit opacities must be between 0 and 1")
 
+    if not np.isfinite(line_radius) or line_radius <= 0:
+        raise ValueError("Line radius must be finite and positive")
     bounds_xyz = xyz if scene_bounds is None else scene_bounds
     bounds_midpoint = (np.min(bounds_xyz, axis=0) + np.max(bounds_xyz, axis=0)) * 0.5
     target = bounds_midpoint if camera_target is None else np.asarray(camera_target, dtype=np.float64)
@@ -1411,7 +1512,20 @@ def make_scene_xml(
             )
         pieces.extend(('    </shape>\n', '  </shape>\n'))
 
-    for point, style_index in zip(xyz, style_indices, strict=True):
+    if line_edges is not None:
+        for start, end in line_edges:
+            pieces.extend((
+                '  <shape type="cylinder">\n',
+                f'    <point name="p0" value="{vector_text(xyz[start])}"/>\n',
+                f'    <point name="p1" value="{vector_text(xyz[end])}"/>\n',
+                f'    <float name="radius" value="{line_radius:.7g}"/>\n',
+                '    <bsdf type="diffuse">\n',
+                f'      <rgb name="reflectance" value="{vector_text(colors[end])}"/>\n',
+                '    </bsdf>\n',
+                '  </shape>\n',
+            ))
+
+    for point, style_index in (zip(xyz, style_indices, strict=True) if show_points else ()):
         pieces.extend(
             (
                 '  <shape type="instance">\n',
@@ -1689,6 +1803,9 @@ def render_time_video(
     soft_floor_transition: bool,
     xml_only: bool,
     visible_frames: int = 0,
+    line_edges: np.ndarray | None = None,
+    line_radius: float = 0.0007,
+    show_points: bool = True,
 ) -> Path:
     if np.asarray(time).shape != (len(xyz),):
         raise ValueError("Each rendered hit must have one time value")
@@ -1720,6 +1837,10 @@ def render_time_video(
             (arrival_frames <= frame_index)
             & ((frame_index < arrival_frames + visible_frames) if visible_frames else True)
         )
+        frame_edges = None
+        if line_edges is not None:
+            remap = np.cumsum(visible) - 1
+            frame_edges = remap[line_edges[np.all(visible[line_edges], axis=1)]]
         frame_xml.write_text(
             make_scene_xml(
                 xyz[visible],
@@ -1740,6 +1861,9 @@ def render_time_video(
                 camera_target,
                 camera_fov,
                 scene_bounds=xyz,
+                line_edges=frame_edges,
+                line_radius=line_radius,
+                show_points=show_points,
             ),
             encoding="utf-8",
         )
@@ -1837,6 +1961,10 @@ def main() -> int:
         if args.particles is not None
         else None
     )
+    if args.lines_only and not args.particle_lines:
+        raise ValueError("--lines-only requires --particle-lines")
+    if args.particle_lines and truth_catalog is None:
+        raise ValueError("--particle-lines requires --particles for ancestry relationships")
     cloud = filter_finite(load_hits(args.input, args.event_id, truth_catalog))
     calo_latest_time = latest_valid_time(cloud.time)
     input_count = len(cloud.xyz)
@@ -1889,6 +2017,8 @@ def main() -> int:
         radii[~truth_highlighted] = args.tracker_radius
         opacities[~truth_highlighted] = args.tracker_opacity
 
+    line_ids = (np.asarray(cloud.truth_leaf) if cloud.truth_leaf is not None
+                else np.full(len(cloud.xyz), -1, dtype=np.int64))
     tracker_count = 0
     tracker_input_count = 0
     tracker_removed_after_calo = 0
@@ -1902,6 +2032,8 @@ def main() -> int:
                 tracker, calo_latest_time
             )
         tracker_count = len(tracker.xyz)
+        line_ids = np.concatenate((line_ids, tracker.truth_leaf if tracker.truth_leaf is not None
+                                   else np.full(tracker_count, -1, dtype=np.int64)))
         tracker_time = tracker.time
         tracker_xyz = display_coordinates(tracker.xyz, detector_scale)
         xyz = np.vstack((xyz, tracker_xyz))
@@ -1954,7 +2086,25 @@ def main() -> int:
         radii = radii[truth_render_mask]
         opacities = opacities[truth_render_mask]
         all_time = all_time[truth_render_mask]
+        line_ids = line_ids[truth_render_mask]
     xyz = rotate_around_beam_axis(xyz, args.beam_roll)
+    line_edges = None
+    if args.particle_lines:
+        hit_count = len(xyz)
+        xyz, all_time, colors, line_edges = connected_particle_tree(
+            xyz, line_ids, all_time, colors, truth_catalog, detector_scale, args.beam_roll)
+        if color_mode == "time":
+            # Newly inserted production vertices must use their own timestamps,
+            # rather than inheriting the color of a descendant hit.
+            time_norm, time_range = normalized_time(all_time, len(xyz))
+            colors = time_colors(time_norm)
+            colors[~valid_time_mask(all_time, len(xyz))] = TRACKER_COLOR
+        added = len(xyz) - hit_count
+        radii = np.concatenate((radii, np.full(added, args.radius)))
+        opacities = np.concatenate((opacities, np.zeros(added)))
+        print(f"Connected particle line segments: {len(line_edges)}; ancestry vertices: {added}")
+        if not len(line_edges):
+            raise ValueError("No particle lines found: need timed hits with direct particle IDs")
     if args.camera == "all":
         cameras = ("perspective", "side", "endcap-positive", "endcap-negative")
     elif args.camera == "endcaps":
@@ -2049,6 +2199,9 @@ def main() -> int:
                 custom_position,
                 custom_target,
                 args.camera_fov,
+                line_edges=line_edges,
+                line_radius=args.line_radius,
+                show_points=not args.lines_only,
             ),
             encoding="utf-8",
         )
@@ -2118,6 +2271,9 @@ def main() -> int:
             args.soft_floor_transition,
             args.xml_only,
             visible_frames=args.video_visible_frames,
+            line_edges=line_edges,
+            line_radius=args.line_radius,
+            show_points=not args.lines_only,
         )
     return 0
 

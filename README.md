@@ -186,6 +186,35 @@ python tune_colliderml_camera.py CALO_HITS.parquet \
   --event-id 15 --color-by truth --truth-roots 444 --truth-depth 2
 ```
 
+Add `--particle-lines` to a direct render to overlay thin cylinders connecting
+hits of each direct particle in time order, plus inferred links to ancestor
+branches. `--particles` is required; `--line-radius` controls thickness (default
+`0.0007` in normalized coordinates). For example:
+
+```bash
+python render_colliderml_event.py CALO_HITS.parquet \
+  --particles PARTICLES.parquet --tracker-hits TRACKER_HITS.parquet \
+  --event-id 15 --color-by truth --truth-roots 444 --truth-depth 2 \
+  --no-show-gray-points --particle-lines --camera side \
+  --output mitsuba_preview/particle_tree.png
+```
+
+Use `--lines-only` to omit hit spheres. Particle production vertices are shared
+junctions: a child's vertex is inserted into its parent's path and starts its
+own branch. Ancestors without hits are included, so represented descendants
+connect back to their stored root. Production coordinates (`vx`, `vy`, `vz`)
+are required for every ancestor. Independent primary roots remain separate trees.
+
+Segments between vertices and hits are straight approximations, not exact
+simulated trajectories. Calorimeter cells use the existing dominant direct
+particle within the dominant ancestry root and the cell's earliest contribution
+time (which can belong to a different contributor). Samples are ordered by time;
+untimed samples come last. Unassigned hits cannot form truth branches. Hit
+sampling and filtering affect the displayed paths. Lines inherit the destination
+color and remain opaque. In time-reveal videos a line appears only while both
+endpoints are visible. These options are currently available in the command-line
+renderer, not the camera tuner.
+
 Timed tracker hits later than the event's latest calorimeter cell time are
 removed by default in both the tuner and the saved Mitsuba render. Untimed hits
 remain visible. Use `--no-trim-tracker-after-calo` to compare against the
@@ -317,6 +346,100 @@ python render_colliderml_event.py EVENT.npy \
   --video-frames 24 --video-fps 12 --width 960 --height 600 --spp 16
 ```
 
+## Energy-colored XY projections
+
+`render_xy_events.py` produces orthographic views of the physical detector XY
+plane, looking along the beam/Z axis. Upper-right area lighting and soft area
+fill keep the background white and the spheres colored. These remain occluding
+3D spheres, not a depth-integrated energy map. Calorimeter cells use log-energy colors;
+tracker hits are gray. A batch shares one energy range (pooled 5th–99.5th
+percentiles), coordinate scale, and framing for direct comparisons. All hits,
+including late tracker hits, are retained. The output folder includes full-size
+PNGs, scene XMLs, a labeled `overview.png`, and `render_settings.json`.
+
+```bash
+python render_xy_events.py --calo CALO_HITS.parquet --tracker TRACKER_HITS.parquet \
+  --events 0 9 15 17 42 73 --output-dir mitsuba_preview/xy_energy_events
+```
+
+Defaults are 1200×1200 pixels and 128 samples per pixel. Use `--size` and `--spp`
+to change them. These are projections of hits, without detector geometry.
+
+## Moving truth-particle animation
+
+`render_particle_motion.py` renders one moving marker per direct truth particle,
+with no persistent points or trails. It matches calorimeter contribution IDs to
+their own timestamps and energies and uses tracker `true_x/true_y/true_z`.
+Simultaneous deposits of one particle become an energy-weighted cell-position
+centroid. Stored `parent_id` relationships insert child production vertices into
+parent paths, including parents with no hits. Reachable siblings begin together
+at their shared production vertex. A parent with later accepted samples continues;
+one ending at a child vertex disappears there. This is a display lifetime rule,
+not a decay classifier: the file does not distinguish all production processes.
+
+Candidate samples must be reachable at at most light speed and allow reaching
+the next anchored child vertex. Inconsistent samples are discarded; unreachable
+child vertices start independently rather than forcing an impossible connection.
+Counts are recorded in the JSON sidecar. The 1-micron tolerance is numerical,
+not a detector-resolution model, so this filtering is conservative. Motion between
+accepted samples is linearly interpolated; it is a visualization, not a fitted or
+simulated trajectory. Other markers disappear within one frame of their last
+sample; that endpoint is not a physical lifetime estimate.
+
+```bash
+python render_particle_motion.py --calo CALO_HITS.parquet \
+  --tracker TRACKER_HITS.parquet --particles PARTICLES.parquet --event-id 15 \
+  --reference-scene mitsuba_preview/event_15_time_frames/frame_0000.xml \
+  --output mitsuba_preview/event_15_time_moving_particles.mp4
+```
+
+The reference XML supplies a custom camera. Output defaults to 120 frames at
+24 fps, 960×540, and 32 samples per pixel. The time window ends at the latest
+calorimeter contribution; later tracker hits are excluded. Marker colors show
+the current event time on a logarithmic blue-to-red scale. A JSON sidecar records
+the time range, marker counts, and interpretation. Test the motion logic with
+`python -m unittest test_particle_motion`.
+
+## Matched energy-colored batch at 256 spp
+
+`render_energy_batch.py` renders energy-colored XY projections and branching
+videos for events 0, 9, 15, 17, 42, and 73. It defaults to 256 samples per pixel,
+1200×1200 projections, and 960×540 videos with 120 frames at 24 fps.
+
+```bash
+python render_energy_batch.py --dataset ../ColliderML/data/sample/ttbar_pu0 \
+  --reference-scene mitsuba_preview/event_15_time_frames/frame_0000.xml \
+  --output-dir mitsuba_preview/energy_256spp --spp 256
+```
+
+The reference scene must exist locally; generated previews are not bundled.
+Create one without rendering an image if needed:
+
+```bash
+python render_colliderml_event.py CALO_HITS.parquet --event-id 15 \
+  --camera custom --camera-position -0.0223 -1.3813 0 --camera-target 0 0 0 \
+  --camera-fov 60 --xml-only --output mitsuba_preview/video_camera.png
+```
+
+Then pass `--reference-scene mitsuba_preview/video_camera.xml` to the batch.
+The dataset folder must contain `calo_hits`, `tracker_hits`, and `particles`
+subfolders with the corresponding `*.events0-99.parquet` files. Use `--events`
+to select another event list. `--spp 256` controls sampling quality, not pixel
+dimensions; `--projection-size`, `--video-width`, and `--video-height` control
+resolution. Each MP4 and its JSON sidecar are written to the batch folder;
+projections and their labeled overview go in its `projections/` subfolder.
+
+Videos use each truth particle's **stored energy**, fixed for that particle;
+these files do not provide its energy loss at every animated position. Child
+markers get their own stored energy colors. All six videos share a pooled
+logarithmic particle-energy scale. Projections instead color **cell deposited
+energy**, with their own shared scale. Tracker hits remain gray in projections
+but moving truth markers use particle energy throughout the videos. Batch
+settings and per-event JSON sidecars record the scales, dimensions, and spp.
+
+For a single energy-colored video, use `render_particle_motion.py --color-by energy`; `--energy-range MIN_GEV MAX_GEV` fixes its logarithmic palette range.
+`--width`, `--height`, and `--spp` control output dimensions and sampling.
+
 ## Legacy Mitsuba 2 point-cloud renderer
 
 Calling the script **render_mitsuba2_pc.py** automatically performs the following in order:
@@ -354,7 +477,7 @@ All the outputs including the resulting JPG files will be saved in the directory
 ## Validation
 
 ```bash
-python -m unittest test_time_video
+python -m unittest test_time_video test_particle_lines test_particle_motion
 ```
 
 ## Attribution and license
