@@ -51,7 +51,7 @@ def blob_mesh(points, spacing=0.001, radius=0.004, partition=True):
     return vertices + origin, faces
 
 
-def load_unit_groups(calo_path, particles_path, event_id, catalog, cloud, pipeline_path):
+def load_unit_groups(calo_path, particles_path, event_id, catalog, cloud, pipeline_path, return_contributions=False):
     """Use TICL's boundary_highest_deposited_v1 on full-event contributions."""
     sys.path.insert(0,str(pipeline_path.resolve()))
     from ticl_from_colliderml.data.primary_sampling import boundary_unit_lookup, collapse_boundary_units
@@ -99,6 +99,8 @@ def load_unit_groups(calo_path, particles_path, event_id, catalog, cloud, pipeli
                  represented_contribution_energy_GeV=float(before.sum()),
                  max_per_hit_conservation_error_GeV=float(np.max(np.abs(after-before))),
                  nested_final_units=0,unassigned_hits=int(np.count_nonzero(before == 0)))
+    if return_contributions:
+        return groups,indices,energies,audit,aggregated
     return groups,indices,energies,audit
 
 

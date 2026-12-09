@@ -362,6 +362,35 @@ python render_xy_events.py --calo CALO_HITS.parquet --tracker TRACKER_HITS.parqu
   --events 0 9 15 17 42 73 --output-dir mitsuba_preview/xy_energy_events
 ```
 
+Try `--palette grand-hotel`, `--palette fox-autumn`, or
+`--palette ocean-adventure` for original Wes Anderson-inspired color ramps.
+Tracker hits stay gray and energy remains logarithmic. For a controlled palette
+comparison, pass `--reference-settings PATH/render_settings.json` to reuse an
+existing batch's energy limits and camera framing, even for a single event.
+For example, append `--events 15 --spp 256 --palette grand-hotel` and choose a
+separate output directory. These are aesthetic palettes; use the shared legend
+when comparing energies, rather than brightness alone.
+
+For stronger separation, use a `-bold` palette variant with
+`--energy-mapping quantile-bands`, for example `--palette grand-hotel-bold`.
+This replaces the smooth log ramp with six discrete energy bands containing
+approximately equal numbers of calorimeter hits in the selected batch. Band
+boundaries (in GeV) are stored as `energy_band_edges_GeV` and shown in MeV on
+the overview. Passing a reference settings file containing those edges reuses
+the same absolute thresholds for other events. Tracker hits remain gray.
+
+`--palette navy-sage --energy-mapping log` uses a smooth interpolated ramp
+through `#011936`, `#465362`, `#82A3A1`, `#9FC490`, and `#C0DFA1`, from low to
+high energy. Palette stops are converted from sRGB to linear reflectance before
+interpolation and rendering.
+
+Add `--saturation 1` to fully saturate interpolated palette colors before
+rendering. This sets HSV saturation in display sRGB while preserving hue and
+value; tracker gray is unaffected. Omit it to retain the original palette.
+Use `--minimum-value 0.7` to lift the HSV brightness range while retaining
+hue and saturation. This remaps value `v` to `0.7 + 0.3*v`, keeping the
+low-energy colors bright instead of near-black.
+
 Defaults are 1200×1200 pixels and 128 samples per pixel. Use `--size` and `--spp`
 to change them. These are projections of hits, without detector geometry.
 
@@ -439,6 +468,33 @@ settings and per-event JSON sidecars record the scales, dimensions, and spp.
 
 For a single energy-colored video, use `render_particle_motion.py --color-by energy`; `--energy-range MIN_GEV MAX_GEV` fixes its logarithmic palette range.
 `--width`, `--height`, and `--spp` control output dimensions and sampling.
+
+## UMAP embedding renders
+
+`render_embedding_umap.py` reads a `.pt` dictionary or `.npz` with an `(N, D)`
+`z` embedding and optional per-point `energy`. It applies seeded three-dimensional
+UMAP without standardizing or resampling the input, then saves an angled Mitsuba
+view and an orthographic view along UMAP dimension 3. These axes are not physical
+detector coordinates. Spheres can occlude in the orthographic view.
+
+Install `umap-learn` in addition to the renderer dependencies; `.pt` input also
+requires `torch`. Tensor files are read with `weights_only=True` on the CPU.
+
+```bash
+python render_embedding_umap.py event_0000000.pt \
+  --output-dir mitsuba_preview/embedding_event_0000000_umap --spp 256
+```
+
+Defaults are Euclidean distance, 15 neighbors, `min_dist=0.1`, seed 42, and
+1200×1200 pixels. Use `--neighbors`, `--min-dist`, `--seed`, and `--size` to change
+them. `embedding_3d.npz` preserves source row indices, raw UMAP coordinates,
+render coordinates, and any supplied energies or labels. `umap_settings.json`
+records parameters, normalization, input hash, package versions, and neighborhood
+trustworthiness (computed on at most 2,000 seeded sample rows).
+Use `--color-by uniform` for neutral gray spheres without energy or label coloring.
+The default `auto` uses energy when present, otherwise saved labels when present,
+otherwise a single color. Labels never enter the UMAP fit. `--radius` controls
+sphere size in normalized render coordinates.
 
 ## Legacy Mitsuba 2 point-cloud renderer
 
@@ -538,3 +594,50 @@ Event 15, rendered with the unit-particle rule and an 80% fitting subset:
 Both views use the same camera and logarithmic 50 keV–6.2 GeV color scale.
 The event contains 387 final units; per-cell contribution energy is conserved,
 and no final units are nested in ancestry.
+
+## Truth-fraction embedding on a unit sphere
+
+`render_unit_sphere.py` uses the same TICL unit-particle rule to create a
+three-dimensional truth embedding. Each unit receives an anchor on the unit
+sphere. A deterministic Fibonacci initialization followed by tangent-plane
+repulsive relaxation approximately maximizes the minimum anchor separation;
+it does not guarantee a globally optimal sphere packing.
+
+By default, pure hits form seeded, irregular branching patterns on the sphere.
+Each unit has a separate minimum spanning tree connecting its pure hits, drawn
+as thin cylinders. Anchors receive bounded random perturbations after packing
+to break up regular spacing. `--seed` makes the layout reproducible.
+Use `--layout caps --anchor-jitter 0 --cap-fraction 0.22` for the original
+regular circular patches.
+For a shared hit, its position is exactly `sum(fraction[u] * anchor[u])`, where
+fractions are positive unit contribution energies normalized by that hit's total
+represented contribution energy. Shared hits receive no jitter and remain inside
+the unit sphere. The default pure-hit pattern radius is 80% of the median nearest-anchor
+angular separation, varied by a seeded factor of 0.7–1.3 per unit. This creates
+large irregular trees with small gaps; neighboring patterns may overlap.
+`--anchor-jitter 0.7` controls irregular anchor spacing and `--radius 0.0055`
+sets the hit-sphere radius. `--cap-fraction 0` makes pure hits coincide exactly with their
+anchors. These are embedding coordinates, not physical detector positions.
+
+```bash
+python render_unit_sphere.py --calo CALO_HITS.parquet --particles PARTICLES.parquet \
+  --event-id 15 \
+  --reference-settings mitsuba_preview/unit_particle_blobs_80pct/settings.json \
+  --output-dir mitsuba_preview/unit_sphere --spp 128
+```
+
+Both an angled 3D view and an XY projection are rendered with Mitsuba. Colors use
+individual cell energies and the exact shared energy range from the referenced
+blob settings. Surface and interior hits can occlude each other. There is no
+opaque sphere shell. All assigned hits are rendered; any unassigned hits are
+reported and saved with NaN embedding coordinates.
+
+`unit_sphere_embedding.npz` stores unit IDs and anchors, original hit coordinates,
+exact barycentric and displayed coordinates, hit energies, pure/assigned masks,
+per-unit spanning-tree edges (`tree_edges`, indexing source rows),
+and the sparse fraction matrix (`fraction_data`, `fraction_indices`,
+`fraction_indptr`, `fraction_shape`, in CSR format). `settings.json` records
+packing separation, hit counts, truth-conservation checks, and energy limits.
+Unit order is deterministic, sorted by descending deposited energy.
+
+Tests: `python -m unittest test_unit_sphere test_truth_blobs`.
