@@ -137,10 +137,10 @@ def scene(xyz, colors, radii, anchors, palette, size, spp, origin, show_grid, fo
     ET.SubElement(film, 'integer', name='height', value=str(size))
     ET.SubElement(film, 'string', name='pixel_format', value='rgba')
     ET.SubElement(film, 'rfilter', type='gaussian')
-    # Soft studio light: a dim white environment for fill, a large key light upper left, a rim light behind.
+    # Soft studio light: a dim white environment for fill, a gentle key light upper right, a weak fill lower left, a rim light behind.
     env = ET.SubElement(root, 'emitter', type='constant')
     ET.SubElement(env, 'rgb', name='radiance', value='0.22,0.22,0.23')
-    for position, power, width in (((-3.5, 4., 5.), 7., 3.), ((4., -1., 3.), 2., 4.), ((0., 3., -5.), 4., 4.)):
+    for position, power, width in (((3.5, 4., 5.), 3.8, 3.), ((-4., -1., 3.), 1.2, 4.), ((0., 3., -5.), 2., 4.)):
         light = ET.SubElement(root, 'shape', type='rectangle')
         t = ET.SubElement(light, 'transform', name='to_world')
         ET.SubElement(t, 'scale', x=str(width), y=str(width), z='1')
