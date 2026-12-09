@@ -1596,6 +1596,7 @@ def add_energy_legend(
     image: Image.Image,
     energy_range: tuple[float, float],
     background: str,
+    label: str = "Cell energy (log)",
 ) -> None:
     width, height = image.size
     bar_width = max(150, min(240, width // 4))
@@ -1621,7 +1622,7 @@ def add_energy_legend(
     label_color = (35, 40, 46) if background == "white" else (224, 229, 236)
     low_text = format_energy(energy_range[0])
     high_text = format_energy(energy_range[1])
-    draw.text((x0, y0 - 20), "Cell energy (log)", fill=label_color, font=font)
+    draw.text((x0, y0 - 20), label, fill=label_color, font=font)
     draw.text((x0, y0 + bar_height + 3), low_text, fill=label_color, font=font)
     high_box = draw.textbbox((0, 0), high_text, font=font)
     draw.text(

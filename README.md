@@ -485,3 +485,56 @@ python -m unittest test_time_video test_particle_lines test_particle_motion
 The original point-cloud renderer was inspired by the
 [PointFlow renderer](https://github.com/zekunhao1995/PointFlowRenderer).
 Original project history and the [license](LICENSE) are preserved in this fork.
+
+## Unit-particle blobs in XY
+
+`render_truth_blobs.py` uses TICL-Pipeline's **boundary_highest_deposited_v1**
+truth convention directly, via `boundary_unit_lookup` and
+`collapse_boundary_units`. Contributors first map to their nearest ancestor-or-self
+produced upstream of |z|=3200 mm and r=1250 mm, respecting primary boundaries.
+Deposited owners then collapse to their highest deposited-unit ancestor over the
+full source calorimeter, before any selection. Pass `--pipeline-path` if the
+TICL checkout is not at `../ticl-pipeline`.
+
+```bash
+python render_truth_blobs.py --calo CALO_HITS.parquet --particles PARTICLES.parquet \
+  --tracker TRACKER_HITS.parquet --event-id 15 --color-by energy --spp 128 \
+  --retained-fraction 0.8 --output-dir mitsuba_preview/unit_particle_blobs_80pct
+```
+
+The environment needs the renderer dependencies, ColliderML, scipy, scikit-image,
+and TICL-Pipeline's import dependencies. Each blob is fitted to the central 80%
+of its unit's contributing cells by count. Median-initialized, iteratively trimmed
+covariance distances reject distant hits while allowing elongated showers. A
+convex envelope is subdivided and smoothed. Small groups round up to at least
+one hit. Convex envelopes fill concavities; 80% specifies the fitting subset,
+not exact containment after smoothing. Outliers remain in the hit comparison.
+
+Blob energy is the sum of **unit contribution energies**, including contributions
+from cells excluded only from the shape fit. Shared cells can contribute to
+multiple units, with their energy partitioned according to truth. The script
+checks per-cell contribution conservation and absence of nested final units.
+This differs from assigning the full cell energy to its dominant contributor.
+
+The hit comparison uses each cell's total energy. Both images use one logarithmic
+range from the minimum positive energy to the maximum across hits and units.
+Equal energies have equal colors. `--reference-settings PATH/render_settings.json`
+reuses a default-palette XY hit render's coordinate scale, camera, and framing,
+while replacing its energy range with the shared range. Both legends show
+this shared range. `--color-by truth` instead assigns distinct colors to units.
+
+Tracker lines join finite-time hits of each direct particle with straight segments;
+3D depth and occlusion are retained. Meshes, images, scenes, unit energy totals,
+retained-hit counts, and conservation checks are saved in the output directory.
+
+Geometry and energy mapping checks: `python -m unittest test_truth_blobs`.
+
+Event 15, rendered with the unit-particle rule and an 80% fitting subset:
+
+| Unit-particle envelopes | Individual calorimeter hits |
+| --- | --- |
+| ![Unit-particle envelopes, with tracker lines](docs/images/unit-particle-blobs-xy.png) | ![Individual hits, with tracker lines](docs/images/unit-particle-hits-xy.png) |
+
+Both views use the same camera and logarithmic 50 keV–6.2 GeV color scale.
+The event contains 387 final units; per-cell contribution energy is conserved,
+and no final units are nested in ancestry.
