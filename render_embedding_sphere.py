@@ -78,7 +78,7 @@ def cap_anchors(count, cap_degrees=62.0, iterations=300):
     return xyz
 
 
-def gram_positions(data, label, anchors_for):
+def gram_positions(data, label, anchors_for, radius_from_norm=True):
     energy = data['energy']
     z = data[f'{label}/z'].astype(np.float64)
     hit, obj, frac = data['truth_hit'], data['truth_obj'], data['truth_fraction']
@@ -100,7 +100,12 @@ def gram_positions(data, label, anchors_for):
     gram = centres @ centres.T
     anchors = anchors_for(gram)
     weights_nnls = np.array([nnls(centres.T, v)[0] for v in z[hits]])
-    xyz = weights_nnls @ anchors
+    projected = weights_nnls @ anchors
+    norm_z = np.linalg.norm(z[hits], axis=1)
+    norm_projected = np.linalg.norm(projected, axis=1)
+    # Direction from the centre weights, radius from the true norm |z_h|: the part of z_h outside the span of the
+    # shown centres (other showers, noise) would otherwise pull every hit inwards although pure hits sit at |z| ~ 1.
+    xyz = projected / np.maximum(norm_projected, 1e-12)[:, None] * norm_z[:, None] if radius_from_norm else projected
     dots = np.clip(z[hits] @ centres.T, 0, None)
     # Colour: the truth fractions of the shown showers mix the shower colours (shared hits look mixed).
     palette = r.truth_palette(int(data['n_colors']))[colour_of_truth[shown]]
@@ -114,7 +119,11 @@ def gram_positions(data, label, anchors_for):
     stats = dict(hits=len(hits), shared_hits=int(shared.sum()), pure_hits=int(pure[hits].sum()),
                  centre_gram_offdiag_max=float(np.max(gram - np.eye(len(gram)))),
                  own_dot_median_pure=float(np.median([dots[k, colour] for k, colour in enumerate(np.argmax(weights, 1)) if pure[hits[k]]])),
-                 norm_quantiles=np.quantile(np.linalg.norm(z[hits], axis=1), [.05, .5, .95]).tolist())
+                 norm_quantiles=np.quantile(norm_z, [.05, .5, .95]).tolist(),
+                 pure_norm_quantiles=np.quantile(norm_z[pure[hits]], [.05, .5, .95]).tolist(),
+                 shared_norm_quantiles=np.quantile(norm_z[shared], [.05, .5, .95]).tolist() if shared.any() else None,
+                 pure_projected_radius_quantiles=np.quantile(norm_projected[pure[hits]], [.05, .5, .95]).tolist(),
+                 radius='|z_h|' if radius_from_norm else '|sum_k w_hk A_k|')
     return xyz, colors, energy[hits], anchors, palette, shared, stats
 
 
@@ -202,11 +211,12 @@ def main():
     p.add_argument('--size', type=int, default=1400)
     p.add_argument('--spp', type=int, default=256)
     p.add_argument('--no-grid', dest='grid', action='store_false')
+    p.add_argument('--projected-radius', dest='radius_from_norm', action='store_false', help='radius from the projection instead of |z|')
     p.add_argument('--merge-dot', type=float, default=.8, help='centres with a larger dot product get neighbouring anchors')
     args = p.parse_args()
     with np.load(args.collision, allow_pickle=False) as d:
         data = {k: d[k] for k in d.files}
-    xyz, colors, energy, anchors, palette, shared, stats = gram_positions(data, args.label, lambda gram: grouped_anchors(gram, args.cap_degrees, args.merge_dot))
+    xyz, colors, energy, anchors, palette, shared, stats = gram_positions(data, args.label, lambda gram: grouped_anchors(gram, args.cap_degrees, args.merge_dot), args.radius_from_norm)
     if len(xyz) > args.max_hits:
         keep = np.argsort(-energy)[:args.max_hits]
         xyz, colors, energy, shared = xyz[keep], colors[keep], energy[keep], shared[keep]
@@ -238,7 +248,7 @@ def main():
     from PIL import Image
     Image.fromarray((np.clip(srgb, 0, 1) * 255).round().astype(np.uint8)).save(args.output)
     stats.update(label=args.label, rendered_hits=len(xyz), anchors=anchors.tolist(), cap_degrees=args.cap_degrees,
-                 placement='z_h ~ sum_k w_hk c_k by non-negative least squares on the loss centres c_k of the shown truth showers; position sum_k w_hk A_k')
+                 placement='z_h ~ sum_k w_hk c_k by non-negative least squares on the loss centres c_k of the shown truth showers; direction of sum_k w_hk A_k, radius |z_h| (or the projection length with --projected-radius)')
     args.output.with_suffix('.json').write_text(json.dumps(stats, indent=1))
     print(json.dumps(stats, indent=1))
 
