@@ -547,6 +547,10 @@ def load_hits(
             for name in ("x", "y", "z", "total_energy", "contrib_times", "detector")
             if name in available
         ]
+        # Newer ColliderML reco calo_cells name the cell energy "energy".
+        energy_column = "total_energy" if "total_energy" in available else ("energy" if "energy" in available else None)
+        if energy_column == "energy":
+            selected.append("energy")
         if truth_catalog is not None:
             truth_required = {"contrib_particle_ids", "contrib_energies"}
             truth_missing = sorted(truth_required - available)
@@ -576,8 +580,8 @@ def load_hits(
         return HitCloud(
             xyz=hits.select("x", "y", "z").to_numpy().astype(np.float64),
             energy=(
-                hits.get_column("total_energy").to_numpy().astype(np.float64)
-                if "total_energy" in selected
+                hits.get_column(energy_column).to_numpy().astype(np.float64)
+                if energy_column is not None
                 else None
             ),
             time=(
