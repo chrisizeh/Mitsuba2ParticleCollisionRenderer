@@ -171,7 +171,7 @@ def scene(xyz, colors, radii, anchors, palette, size, spp, origin, show_grid, fo
     if show_grid:
         # Wire sphere like a globe: an outline, latitudes and meridians, thin and light grey.
         t = np.linspace(0, 2 * np.pi, 121)
-        grey = (.42, .44, .47)
+        grey = (.6, .62, .65)
         circles = [np.column_stack((np.cos(t), np.sin(t), 0 * t))]
         for lat in (-60, -30, 30, 60):
             rr, zz = np.cos(np.radians(lat)), np.sin(np.radians(lat))
@@ -182,7 +182,7 @@ def scene(xyz, colors, radii, anchors, palette, size, spp, origin, show_grid, fo
         for c in circles:
             c = c[:, [0, 2, 1]]  # equator in the x-z plane, pole along y (up)
             for p, q in zip(c[:-1], c[1:]):
-                cylinder(p, q, .0028, grey)
+                cylinder(p, q, .0018, grey)
     for k, a in enumerate(anchors):
         cylinder((0, 0, 0), a, .0035, (.35, .37, .4))
     order = np.argsort(-radii)
@@ -238,7 +238,7 @@ def main():
     from PIL import Image
     Image.fromarray((np.clip(srgb, 0, 1) * 255).round().astype(np.uint8)).save(args.output)
     stats.update(label=args.label, rendered_hits=len(xyz), anchors=anchors.tolist(), cap_degrees=args.cap_degrees,
-                 placement='a_hk = max(z_h . c_k, 0) on the loss centres c_k of the shown truth showers; position sum_k a_hk A_k')
+                 placement='z_h ~ sum_k w_hk c_k by non-negative least squares on the loss centres c_k of the shown truth showers; position sum_k w_hk A_k')
     args.output.with_suffix('.json').write_text(json.dumps(stats, indent=1))
     print(json.dumps(stats, indent=1))
 
