@@ -4,12 +4,13 @@
 The light_gram loss pulls every pure hit of a truth shower onto that shower's unit centre
 ``c_k = normalize(sum_pure E_h z_h)``, makes the centres of different showers orthogonal (Gram
 dot products 0) and puts a shared hit at the fraction-weighted mixture of its showers' centres,
-inside the sphere. This script measures exactly those dot products on the trained embedding,
-``a_hk = max(z_h . c_k, 0)``, for the shown showers, and draws each hit at ``sum_k a_hk A_k``,
-where the anchors ``A_k`` are spread over the visible cap of a unit sphere. A perfect embedding
-puts pure hits on their anchors and shared hits on the straight chords between them; whatever
-the model gets wrong appears as hits drifting towards a foreign anchor, inside the sphere, or
-off it (norm above 1).
+inside the sphere. This script measures those centres on the trained embedding, writes every hit as a non-negative
+combination of them, ``z_h ~ sum_k w_hk c_k`` (non-negative least squares), and draws it at
+``sum_k w_hk A_k``. The anchors ``A_k`` are spread over the visible cap of a unit sphere; showers
+whose centres the model did not separate (dot product above ``--merge-dot``; the loss only separates
+showers within its ΔR radius, so these are usually far apart in the detector) get neighbouring
+anchors. A perfect embedding puts pure hits on their anchors and shared hits on the chords between
+them; what the model gets wrong appears as hits pulled towards a foreign anchor or off the sphere.
 
 Input is the ``scripts.paper.figure1_export`` collision file of TICL-TDL (``energy``,
 ``truth_hit/obj/fraction``, ``truth_colour``, ``n_colors`` and ``<label>/z``).
@@ -22,6 +23,32 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 import render_colliderml_event as r
+
+
+def grouped_anchors(gram, cap_degrees=62.0, merge_dot=0.8, offset_degrees=9.0):
+    """Anchors on the cap; showers whose centres have a dot product above ``merge_dot`` share a spot, a few degrees apart."""
+    n = len(gram)
+    group = np.arange(n)
+    for i in range(n):
+        for j in range(i):
+            if gram[i, j] > merge_dot:
+                group[group == group[i]] = group[j]
+    labels, group = np.unique(group, return_inverse=True)
+    spots = cap_anchors(len(labels), cap_degrees)
+    anchors = np.zeros((n, 3))
+    for g, spot in enumerate(spots):
+        members = np.flatnonzero(group == g)
+        axis = np.cross(spot, [0., 1., 0.] if abs(spot[1]) < .9 else [1., 0., 0.])
+        axis /= np.linalg.norm(axis)
+        other = np.cross(spot, axis)
+        for k, m in enumerate(members):
+            if len(members) == 1:
+                anchors[m] = spot
+                continue
+            phase = 2 * np.pi * k / len(members)
+            angle = np.radians(offset_degrees)
+            anchors[m] = np.cos(angle) * spot + np.sin(angle) * (np.cos(phase) * axis + np.sin(phase) * other)
+    return anchors
 
 
 def cap_anchors(count, cap_degrees=62.0, iterations=300):
@@ -68,9 +95,13 @@ def gram_positions(data, label, anchors_for):
     centres = np.array(centres)
     is_shown = np.isin(obj, shown)
     hits = np.unique(hit[is_shown])
+    from scipy.optimize import nnls
+
+    gram = centres @ centres.T
+    anchors = anchors_for(gram)
+    weights_nnls = np.array([nnls(centres.T, v)[0] for v in z[hits]])
+    xyz = weights_nnls @ anchors
     dots = np.clip(z[hits] @ centres.T, 0, None)
-    anchors = anchors_for(len(shown))
-    xyz = dots @ anchors
     # Colour: the truth fractions of the shown showers mix the shower colours (shared hits look mixed).
     palette = r.truth_palette(int(data['n_colors']))[colour_of_truth[shown]]
     f = np.zeros((len(energy), len(shown)))
@@ -80,7 +111,6 @@ def gram_positions(data, label, anchors_for):
     weights = f[hits] / np.maximum(f[hits].sum(1, keepdims=True), 1e-12)
     colors = weights @ palette
     shared = (f[hits] > 0).sum(1) > 1
-    gram = centres @ centres.T
     stats = dict(hits=len(hits), shared_hits=int(shared.sum()), pure_hits=int(pure[hits].sum()),
                  centre_gram_offdiag_max=float(np.max(gram - np.eye(len(gram)))),
                  own_dot_median_pure=float(np.median([dots[k, colour] for k, colour in enumerate(np.argmax(weights, 1)) if pure[hits[k]]])),
@@ -92,13 +122,13 @@ def vec(v):
     return ','.join(f'{x:.6g}' for x in v)
 
 
-def scene(xyz, colors, radii, anchors, palette, size, spp, origin, show_grid):
+def scene(xyz, colors, radii, anchors, palette, size, spp, origin, show_grid, fov=31.):
     root = ET.Element('scene', version='3.0.0')
     integrator = ET.SubElement(root, 'integrator', type='path')
     ET.SubElement(integrator, 'integer', name='max_depth', value='8')
     ET.SubElement(integrator, 'boolean', name='hide_emitters', value='true')  # transparent background
     sensor = ET.SubElement(root, 'sensor', type='perspective')
-    ET.SubElement(sensor, 'float', name='fov', value='31')
+    ET.SubElement(sensor, 'float', name='fov', value=f'{fov:.4g}')
     tr = ET.SubElement(sensor, 'transform', name='to_world')
     ET.SubElement(tr, 'lookat', origin=vec(origin), target='0,0,0', up='0,1,0')
     ET.SubElement(ET.SubElement(sensor, 'sampler', type='multijitter'), 'integer', name='sample_count', value=str(spp))
@@ -109,7 +139,7 @@ def scene(xyz, colors, radii, anchors, palette, size, spp, origin, show_grid):
     ET.SubElement(film, 'rfilter', type='gaussian')
     # Soft studio light: a dim white environment for fill, a large key light upper left, a rim light behind.
     env = ET.SubElement(root, 'emitter', type='constant')
-    ET.SubElement(env, 'rgb', name='radiance', value='0.32,0.32,0.34')
+    ET.SubElement(env, 'rgb', name='radiance', value='0.22,0.22,0.23')
     for position, power, width in (((-3.5, 4., 5.), 7., 3.), ((4., -1., 3.), 2., 4.), ((0., 3., -5.), 4., 4.)):
         light = ET.SubElement(root, 'shape', type='rectangle')
         t = ET.SubElement(light, 'transform', name='to_world')
@@ -141,7 +171,7 @@ def scene(xyz, colors, radii, anchors, palette, size, spp, origin, show_grid):
     if show_grid:
         # Wire sphere like a globe: an outline, latitudes and meridians, thin and light grey.
         t = np.linspace(0, 2 * np.pi, 121)
-        grey = (.55, .57, .6)
+        grey = (.42, .44, .47)
         circles = [np.column_stack((np.cos(t), np.sin(t), 0 * t))]
         for lat in (-60, -30, 30, 60):
             rr, zz = np.cos(np.radians(lat)), np.sin(np.radians(lat))
@@ -152,7 +182,7 @@ def scene(xyz, colors, radii, anchors, palette, size, spp, origin, show_grid):
         for c in circles:
             c = c[:, [0, 2, 1]]  # equator in the x-z plane, pole along y (up)
             for p, q in zip(c[:-1], c[1:]):
-                cylinder(p, q, .0022, grey)
+                cylinder(p, q, .0028, grey)
     for k, a in enumerate(anchors):
         cylinder((0, 0, 0), a, .0035, (.35, .37, .4))
     order = np.argsort(-radii)
@@ -172,18 +202,24 @@ def main():
     p.add_argument('--size', type=int, default=1400)
     p.add_argument('--spp', type=int, default=256)
     p.add_argument('--no-grid', dest='grid', action='store_false')
+    p.add_argument('--merge-dot', type=float, default=.8, help='centres with a larger dot product get neighbouring anchors')
     args = p.parse_args()
     with np.load(args.collision, allow_pickle=False) as d:
         data = {k: d[k] for k in d.files}
-    xyz, colors, energy, anchors, palette, shared, stats = gram_positions(data, args.label, lambda n: cap_anchors(n, args.cap_degrees))
+    xyz, colors, energy, anchors, palette, shared, stats = gram_positions(data, args.label, lambda gram: grouped_anchors(gram, args.cap_degrees, args.merge_dot))
     if len(xyz) > args.max_hits:
         keep = np.argsort(-energy)[:args.max_hits]
         xyz, colors, energy, shared = xyz[keep], colors[keep], energy[keep], shared[keep]
-    radii = args.radius * np.clip((energy / np.median(energy)) ** (1 / 3), .5, 2.5)
+    radii = args.radius * np.clip((energy / np.median(energy)) ** (1 / 4), .7, 1.6)
+    # Hits far off the sphere (norm well above 1) would leave the frame: keep them at 1.25.
+    norm = np.linalg.norm(xyz, axis=1, keepdims=True)
+    xyz = np.where(norm > 1.25, xyz / np.maximum(norm, 1e-12) * 1.25, xyz)
     # The anchor cap is centred on +z; the camera looks at it from slightly above, y up.
     view = np.array([0., .25, 1.])
     origin = view / np.linalg.norm(view) * 4.6
-    root = scene(xyz, colors, radii, anchors, palette, args.size, args.spp, origin, args.grid)
+    distance = np.linalg.norm(origin)
+    fov = 2 * np.degrees(np.arctan(1.32 / distance))
+    root = scene(xyz, colors, radii, anchors, palette, args.size, args.spp, origin, args.grid, fov)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     xml = args.output.with_suffix('.xml')
     ET.ElementTree(root).write(xml, encoding='unicode')
