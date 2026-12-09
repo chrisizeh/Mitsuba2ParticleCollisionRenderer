@@ -219,10 +219,35 @@ def scene_xml(xyz, colors, size, spp, extent, show_hits):
     return root
 
 
+def load_external_groups(path):
+    """Hits and colour groups from an npz (``xyz``, ``energy``, ``group``, ``n_colors``), e.g. reconstructed showers.
+
+    ``group`` is a colour index per hit (-1 grey). Files that share ``n_colors`` share one palette, so the same
+    index has the same colour in every render (truth, our reconstruction, Pandora).
+    """
+    with np.load(path) as data:
+        cloud = r.HitCloud(xyz=np.asarray(data['xyz'], dtype=float), energy=np.asarray(data['energy'], dtype=float),
+                           event_id=int(data['event_id']) if 'event_id' in data.files else None)
+        group = np.asarray(data['group'], dtype=int)
+        n_colors = int(data['n_colors']) if 'n_colors' in data.files else int(group.max()) + 1
+    if len(group) != len(cloud.xyz):
+        raise ValueError('group must have one entry per hit')
+    finite = np.isfinite(cloud.xyz).all(axis=1) & np.isfinite(cloud.energy)
+    cloud, group = r.HitCloud(xyz=cloud.xyz[finite], energy=cloud.energy[finite], event_id=cloud.event_id), group[finite]
+    groups = [int(g) for g in np.unique(group) if g >= 0]
+    indices = {g: np.flatnonzero(group == g) for g in groups}
+    energies = np.array([cloud.energy[indices[g]].sum() for g in groups])
+    audit = dict(truth_convention=f'external groups from {Path(path).name}', units=len(groups), n_colors=n_colors,
+                 unassigned_hits=int(np.count_nonzero(group < 0)))
+    return cloud, groups, indices, energies, audit, r.truth_palette(max(n_colors, 1))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--calo', type=Path, required=True)
-    p.add_argument('--particles', type=Path, required=True)
+    p.add_argument('--calo', type=Path)
+    p.add_argument('--particles', type=Path)
+    p.add_argument('--groups', type=Path, help='npz with xyz, energy, group (colour index, -1 grey) and n_colors; replaces --calo/--particles')
+    p.add_argument('--name', help='output name stem (default event_<id>_<color-by>)')
     p.add_argument('--tracker', type=Path, help='Tracker hits drawn as time-ordered lines per direct truth particle')
     p.add_argument('--color-by', choices=('energy', 'truth'), default='energy')
     p.add_argument('--event-id', type=int, default=15)
@@ -234,20 +259,31 @@ def main():
     p.add_argument('--output-dir', type=Path, default=Path('mitsuba_preview/truth_blobs'))
     args = p.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    catalog = r.load_truth_catalog(args.particles, args.event_id, truth_depth=0)
-    cloud = r.filter_finite(r.load_hits(args.calo, args.event_id, catalog))
+    if args.groups is None and (args.calo is None or args.particles is None):
+        p.error('give --groups, or both --calo and --particles')
+    if args.groups is not None:
+        if args.tracker is not None or args.color_by != 'truth':
+            p.error('--groups colours by its groups: use --color-by truth and no --tracker')
+        cloud, groups, group_indices, group_energy, unit_audit, shared_palette = load_external_groups(args.groups)
+        catalog = None
+    else:
+        catalog = r.load_truth_catalog(args.particles, args.event_id, truth_depth=0)
+        cloud = r.filter_finite(r.load_hits(args.calo, args.event_id, catalog))
     scale = float(np.abs(cloud.xyz).max())
     reference = json.loads(args.reference_settings.read_text()) if args.reference_settings else {}
     if reference.get('palette', 'default') != 'default' or reference.get('saturation') is not None or reference.get('minimum_value') is not None:
         raise ValueError('This renderer uses the default energy palette; supply reference settings with that palette')
     scale = float(reference.get('shared_coordinate_scale', scale))
     xyz = r.display_coordinates(cloud.xyz, scale)
-    groups, group_indices, group_energy, unit_audit = load_unit_groups(
-        args.calo,args.particles,args.event_id,catalog,cloud,args.pipeline_path)
+    if args.groups is None:
+        groups, group_indices, group_energy, unit_audit = load_unit_groups(
+            args.calo,args.particles,args.event_id,catalog,cloud,args.pipeline_path)
     print(json.dumps(unit_audit),flush=True)
     energy_range = None
     if args.color_by == 'energy':
         hit_colors, palette, energy_range = shared_energy_colors(cloud.energy, group_energy, reference)
+    elif args.groups is not None:
+        palette = shared_palette[groups]
     else:
         palette = r.truth_palette(len(groups))
     colors = np.full((len(xyz), 3), .4)
@@ -263,13 +299,13 @@ def main():
         retained = central_truth_hits(group_points, args.retained_fraction)
         # One envelope per truth group, fitted only to its central hits.
         vertices, faces = cluster_envelope(group_points[retained], np.inf)
-        mesh = args.output_dir / f'group_{g}.ply'
+        mesh = args.output_dir / f'{args.name or "group"}_{g}.ply'
         write_ply(mesh, vertices, faces)
         shape = ET.SubElement(root, 'shape', type='ply')
         ET.SubElement(shape, 'string', name='filename', value=str(mesh.resolve()))
         bsdf = ET.SubElement(shape, 'bsdf', type='diffuse')
         ET.SubElement(bsdf, 'rgb', name='reflectance', value=','.join(map(str,color)))
-        records.append(dict(particle_id=g, pdg_id=catalog.particle_pdg_id.get(g),
+        records.append(dict(particle_id=g, pdg_id=None if catalog is None else catalog.particle_pdg_id.get(g),
             hits=len(member_indices), retained_hits=len(retained), retained_fraction=len(retained)/len(member_indices), energy_GeV=float(group_energy[group_index]), color_linear_rgb=color.tolist()))
         print(f'Unit {g}: {len(retained)}/{len(member_indices)} fitting hits, {len(faces)} triangles', flush=True)
     tracker_segments = []
@@ -292,7 +328,8 @@ def main():
             ET.SubElement(shape, 'float', name='radius', value='0.00065')
             bsdf = ET.SubElement(shape, 'bsdf', type='diffuse')
             ET.SubElement(bsdf, 'rgb', name='reflectance', value='.18,.18,.18')
-        output = args.output_dir / f'event_{args.event_id}_{args.color_by}_{suffix}_xy.png'
+        stem = args.name or f'event_{args.event_id}_{args.color_by}'
+        output = args.output_dir / f'{stem}_{suffix}_xy.png'
         xml = output.with_suffix('.xml')
         ET.ElementTree(scene).write(xml, encoding='unicode')
         r.render_views(xml, output, ('custom',), 0., 'white', None, False, True, False)
@@ -304,7 +341,7 @@ def main():
     settings.update(unit_audit=unit_audit, energy_range_GeV=energy_range, tracker_segments=len(tracker_segments), scale=scale, envelope_padding_physical=r.DEFAULT_HIT_RADIUS*scale, groups=records,
         unassigned_hits=unit_audit['unassigned_hits'], projection='physical XY; same +Z camera as hit render',
         method='One smoothed envelope per boundary_highest_deposited_v1 unit, fitted to central retained fraction by iteratively trimmed ellipsoidal distance; summed unit contributions; joint hit-and-unit energy range')
-    (args.output_dir/'settings.json').write_text(json.dumps(settings, default=str, indent=2))
+    (args.output_dir/f'{args.name or "settings"}{"_settings" if args.name else ""}.json').write_text(json.dumps(settings, default=str, indent=2))
 
 
 if __name__ == '__main__':
