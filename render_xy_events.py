@@ -13,6 +13,8 @@ import render_colliderml_event as r
 # Original cinema-inspired palettes, ordered from low to high energy.
 PALETTE_HEX = {
     'navy-sage': ['011936', '465362', '82A3A1', '9FC490', 'C0DFA1'],
+    # One-hue slate ramp (light, low energy, to dark, high energy) that leaves colour to the shower panels.
+    'slate': ['D6DCE2', 'A9B6C3', '7A8EA2', '4D6680', '22374D'],
     'grand-hotel': ['493054', '764773', 'B16B8A', 'D997AA', 'E5B278', 'EDCA89'],
     'fox-autumn': ['384D43', '69734B', 'A8994F', 'D1AC52', 'D77C45', 'B64B34'],
     'ocean-adventure': ['25445C', '447C91', '79A8AB', 'C5C5A2', 'E9B269', 'D65B4D'],

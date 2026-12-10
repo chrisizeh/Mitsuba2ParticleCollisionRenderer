@@ -83,7 +83,8 @@ def gram_positions(data, label, anchors_for, radius_from_norm=True):
     z = data[f'{label}/z'].astype(np.float64)
     hit, obj, frac = data['truth_hit'], data['truth_obj'], data['truth_fraction']
     colour_of_truth = data['truth_colour']
-    shown = np.flatnonzero(colour_of_truth >= 0)
+    n_colors = int(data['n_colors'])
+    shown = np.flatnonzero((colour_of_truth >= 0) & (colour_of_truth < n_colors))
     shown = shown[np.argsort(colour_of_truth[shown])]
     n_truth_per_hit = np.bincount(hit, minlength=len(energy))
     pure = n_truth_per_hit == 1
@@ -108,7 +109,11 @@ def gram_positions(data, label, anchors_for, radius_from_norm=True):
     xyz = projected / np.maximum(norm_projected, 1e-12)[:, None] * norm_z[:, None] if radius_from_norm else projected
     dots = np.clip(z[hits] @ centres.T, 0, None)
     # Colour: the truth fractions of the shown showers mix the shower colours (shared hits look mixed).
-    palette = r.truth_palette(int(data['n_colors']))[colour_of_truth[shown]]
+    if 'palette' in data:  # display sRGB hex; Mitsuba reflectance is linear
+        srgb = np.array([[int(str(c).lstrip('#')[i:i + 2], 16) / 255 for i in (0, 2, 4)] for c in data['palette']])
+        palette = np.where(srgb <= .04045, srgb / 12.92, ((srgb + .055) / 1.055) ** 2.4)[colour_of_truth[shown]]
+    else:
+        palette = r.truth_palette(n_colors)[colour_of_truth[shown]]
     f = np.zeros((len(energy), len(shown)))
     column = {t: k for k, t in enumerate(shown)}
     keep = is_shown

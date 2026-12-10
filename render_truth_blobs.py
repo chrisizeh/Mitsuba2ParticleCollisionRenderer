@@ -195,7 +195,7 @@ def write_ply(path, vertices, faces):
         np.savetxt(f, np.column_stack((np.full(len(faces), 3), faces)), fmt='%d')
 
 
-def scene_xml(xyz, colors, size, spp, extent, show_hits):
+def scene_xml(xyz, colors, size, spp, extent, show_hits, centre=(0., 0.)):
     root = ET.fromstring(r.make_scene_xml(xyz, colors, np.full(len(xyz), r.DEFAULT_HIT_RADIUS),
         np.ones(len(xyz)), size, size, spp, ('custom',), 1., 'white', 24, False,
         True, np.zeros(3), np.array([3.,0,0]), np.zeros(3), 60.))
@@ -206,7 +206,8 @@ def scene_xml(xyz, colors, size, spp, extent, show_hits):
     transform = sensor.find('transform'); transform.clear(); transform.set('name', 'toWorld')
     ET.SubElement(transform, 'scale', x=str(extent), y=str(extent), z='1')
     # Match the existing hit XY camera and lighting.
-    ET.SubElement(transform, 'lookat', origin='3,0,0', target='0,0,0', up='0,0,1')
+    cy, cz = centre
+    ET.SubElement(transform, 'lookat', origin=f'3,{cy},{cz}', target=f'0,{cy},{cz}', up='0,0,1')
     for node in list(root):
         if node.tag == 'emitter' or (node.tag == 'shape' and
             (not show_hits or node.get('type') == 'rectangle')):
@@ -232,16 +233,20 @@ def load_external_groups(path):
                            event_id=int(data['event_id']) if 'event_id' in data.files else None)
         group = np.asarray(data['group'], dtype=int)
         n_colors = int(data['n_colors']) if 'n_colors' in data.files else int(group.max()) + 1
+        srgb = None
+        if 'palette' in data.files:  # display sRGB hex; Mitsuba reflectance is linear
+            srgb = np.array([[int(str(c).lstrip('#')[i:i + 2], 16) / 255 for i in (0, 2, 4)] for c in data['palette']])
     if len(group) != len(cloud.xyz):
         raise ValueError('group must have one entry per hit')
     finite = np.isfinite(cloud.xyz).all(axis=1) & np.isfinite(cloud.energy)
     cloud, group = r.HitCloud(xyz=cloud.xyz[finite], energy=cloud.energy[finite], event_id=cloud.event_id), group[finite]
-    groups = [int(g) for g in np.unique(group) if g >= 0]
+    groups = [int(g) for g in np.unique(group) if 0 <= g < n_colors]
     indices = {g: np.flatnonzero(group == g) for g in groups}
     energies = np.array([cloud.energy[indices[g]].sum() for g in groups])
     audit = dict(truth_convention=f'external groups from {Path(path).name}', units=len(groups), n_colors=n_colors,
                  unassigned_hits=int(np.count_nonzero(group < 0)))
-    return cloud, groups, indices, energies, audit, r.truth_palette(max(n_colors, 1))
+    shades = r.truth_palette(max(n_colors, 1)) if srgb is None else np.where(srgb <= .04045, srgb / 12.92, ((srgb + .055) / 1.055) ** 2.4)
+    return cloud, groups, indices, energies, audit, shades
 
 
 def main():
@@ -250,6 +255,7 @@ def main():
     p.add_argument('--particles', type=Path)
     p.add_argument('--groups', type=Path, help='npz with xyz, energy, group (colour index, -1 grey) and n_colors; replaces --calo/--particles')
     p.add_argument('--name', help='output name stem (default event_<id>_<color-by>)')
+    p.add_argument('--frame-from', type=Path, help='--groups npz whose coloured hits set the camera centre and extent (share it across renders)')
     p.add_argument('--tracker', type=Path, help='Tracker hits drawn as time-ordered lines per direct truth particle')
     p.add_argument('--color-by', choices=('energy', 'truth'), default='energy')
     p.add_argument('--event-id', type=int, default=15)
@@ -293,7 +299,15 @@ def main():
         colors[group_indices[g]] = color
     extent = (float(np.abs(xyz[:,1:]).max()) + r.DEFAULT_HIT_RADIUS * 3) * 1.07
     extent = float(reference.get('film_half_extent', extent))
-    root = scene_xml(xyz, colors, args.size, args.spp, extent, False)
+    centre = (0., 0.)
+    if args.frame_from is not None:
+        with np.load(args.frame_from) as frame:
+            framed = np.asarray(frame['xyz'], dtype=float)[(np.asarray(frame['group']) >= 0) & (np.asarray(frame['group']) < int(frame['n_colors']))]
+        framed = r.display_coordinates(framed, scale)[:, 1:]
+        lo, hi = framed.min(axis=0), framed.max(axis=0)
+        centre = tuple(((lo + hi) / 2).tolist())
+        extent = float((hi - lo).max() / 2 * 1.15 + r.DEFAULT_HIT_RADIUS * 3)
+    root = scene_xml(xyz, colors, args.size, args.spp, extent, False, centre)
     records = []
     for group_index, (g, color) in enumerate(zip(groups, palette)):
         member_indices = group_indices[g]
@@ -322,7 +336,7 @@ def main():
             for a, b in zip(indices[:-1], indices[1:]):
                 if np.linalg.norm(positions[a]-positions[b]) > 1e-12:
                     tracker_segments.append((positions[a], positions[b]))
-    for suffix, scene in [('blobs', root), ('hits', scene_xml(xyz, hit_colors if args.color_by == 'energy' else colors, args.size, args.spp, extent, True))]:
+    for suffix, scene in [('blobs', root), ('hits', scene_xml(xyz, hit_colors if args.color_by == 'energy' else colors, args.size, args.spp, extent, True, centre))]:
         for start, end in tracker_segments:
             shape = ET.SubElement(scene, 'shape', type='cylinder')
             ET.SubElement(shape, 'point', name='p0', value=','.join(map(str,start)))
