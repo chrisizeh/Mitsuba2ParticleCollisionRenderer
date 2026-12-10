@@ -233,6 +233,8 @@ def load_external_groups(path):
                            event_id=int(data['event_id']) if 'event_id' in data.files else None)
         group = np.asarray(data['group'], dtype=int)
         n_colors = int(data['n_colors']) if 'n_colors' in data.files else int(group.max()) + 1
+        context = np.asarray(data['context'], dtype=int) if 'context' in data.files else None
+        radii = np.asarray(data['detector_radii'], dtype=float) if 'detector_radii' in data.files else np.zeros(0)
         srgb = None
         if 'palette' in data.files:  # display sRGB hex; Mitsuba reflectance is linear
             srgb = np.array([[int(str(c).lstrip('#')[i:i + 2], 16) / 255 for i in (0, 2, 4)] for c in data['palette']])
@@ -240,13 +242,32 @@ def load_external_groups(path):
         raise ValueError('group must have one entry per hit')
     finite = np.isfinite(cloud.xyz).all(axis=1) & np.isfinite(cloud.energy)
     cloud, group = r.HitCloud(xyz=cloud.xyz[finite], energy=cloud.energy[finite], event_id=cloud.event_id), group[finite]
+    context = None if context is None else context[finite]
     groups = [int(g) for g in np.unique(group) if 0 <= g < n_colors]
     indices = {g: np.flatnonzero(group == g) for g in groups}
     energies = np.array([cloud.energy[indices[g]].sum() for g in groups])
     audit = dict(truth_convention=f'external groups from {Path(path).name}', units=len(groups), n_colors=n_colors,
                  unassigned_hits=int(np.count_nonzero(group < 0)))
     shades = r.truth_palette(max(n_colors, 1)) if srgb is None else np.where(srgb <= .04045, srgb / 12.92, ((srgb + .055) / 1.055) ** 2.4)
-    return cloud, groups, indices, energies, audit, shades
+    return cloud, groups, indices, energies, audit, shades, dict(context=context, radii=radii)
+
+
+CONTEXT_GREY = (.72, .75, .77)  # linear reflectance of the grey context showers (light grey on screen)
+OUTLINE_GREY = (.45, .5, .53)
+
+
+def add_outline(root, radii, scale, line_width, segments=360):
+    """Barrel outline in the XY view: one ring per radius (ECAL inner, ECAL outer, HCAL outer), behind the showers."""
+    for radius in np.asarray(radii, dtype=float) / scale:
+        angle = np.linspace(0, 2 * np.pi, segments + 1)
+        ring = np.stack([np.full_like(angle, -1.5), radius * np.cos(angle), radius * np.sin(angle)], 1)
+        for a, b in zip(ring[:-1], ring[1:]):
+            shape = ET.SubElement(root, 'shape', type='cylinder')
+            ET.SubElement(shape, 'point', name='p0', value=','.join(map(str, a)))
+            ET.SubElement(shape, 'point', name='p1', value=','.join(map(str, b)))
+            ET.SubElement(shape, 'float', name='radius', value=str(line_width))
+            bsdf = ET.SubElement(shape, 'bsdf', type='diffuse')
+            ET.SubElement(bsdf, 'rgb', name='reflectance', value=','.join(map(str, OUTLINE_GREY)))
 
 
 def main():
@@ -256,6 +277,10 @@ def main():
     p.add_argument('--groups', type=Path, help='npz with xyz, energy, group (colour index, -1 grey) and n_colors; replaces --calo/--particles')
     p.add_argument('--name', help='output name stem (default event_<id>_<color-by>)')
     p.add_argument('--frame-from', type=Path, help='--groups npz whose coloured hits set the camera centre and extent (share it across renders)')
+    p.add_argument('--frame', choices=('showers', 'detector'), default='showers', help='with --frame-from: frame the coloured showers, or the whole calorimeter')
+    p.add_argument('--no-context', action='store_true', help='leave out the grey context showers of the --groups file')
+    p.add_argument('--no-outline', action='store_true', help='leave out the detector outline of the --groups file')
+    p.add_argument('--context-min-hits', type=int, default=20, help='smallest grey context shower drawn, in hits')
     p.add_argument('--tracker', type=Path, help='Tracker hits drawn as time-ordered lines per direct truth particle')
     p.add_argument('--color-by', choices=('energy', 'truth'), default='energy')
     p.add_argument('--event-id', type=int, default=15)
@@ -272,9 +297,10 @@ def main():
     if args.groups is not None:
         if args.tracker is not None or args.color_by != 'truth':
             p.error('--groups colours by its groups: use --color-by truth and no --tracker')
-        cloud, groups, group_indices, group_energy, unit_audit, shared_palette = load_external_groups(args.groups)
+        cloud, groups, group_indices, group_energy, unit_audit, shared_palette, extras = load_external_groups(args.groups)
         catalog = None
     else:
+        extras = dict(context=None, radii=np.zeros(0))
         catalog = r.load_truth_catalog(args.particles, args.event_id, truth_depth=0)
         cloud = r.filter_finite(r.load_hits(args.calo, args.event_id, catalog))
     scale = float(np.abs(cloud.xyz).max())
@@ -307,6 +333,9 @@ def main():
         lo, hi = framed.min(axis=0), framed.max(axis=0)
         centre = tuple(((lo + hi) / 2).tolist())
         extent = float((hi - lo).max() / 2 * 1.15 + r.DEFAULT_HIT_RADIUS * 3)
+        if args.frame == 'detector':
+            outer = float(extras['radii'].max()) / scale if len(extras['radii']) else float(np.abs(xyz[:, 1:]).max())
+            centre, extent = (0., 0.), outer * 1.04
     root = scene_xml(xyz, colors, args.size, args.spp, extent, False, centre)
     records = []
     for group_index, (g, color) in enumerate(zip(groups, palette)):
@@ -324,6 +353,24 @@ def main():
         records.append(dict(particle_id=g, pdg_id=None if catalog is None else catalog.particle_pdg_id.get(g),
             hits=len(member_indices), retained_hits=len(retained), retained_fraction=len(retained)/len(member_indices), energy_GeV=float(group_energy[group_index]), color_linear_rgb=color.tolist()))
         print(f'Unit {g}: {len(retained)}/{len(member_indices)} fitting hits, {len(faces)} triangles', flush=True)
+    context_shown = 0
+    if extras['context'] is not None and not args.no_context:
+        # Grey context: every other shower above the export's energy cut, fitted like the coloured ones.
+        for obj in np.unique(extras['context'][extras['context'] >= 0]):
+            members = np.flatnonzero(extras['context'] == obj)
+            if len(members) < args.context_min_hits:
+                continue
+            retained = central_truth_hits(xyz[members], args.retained_fraction)
+            vertices, faces = cluster_envelope(xyz[members][retained], np.inf)
+            mesh = args.output_dir / f'{args.name or "group"}_context_{obj}.ply'
+            write_ply(mesh, vertices, faces)
+            shape = ET.SubElement(root, 'shape', type='ply')
+            ET.SubElement(shape, 'string', name='filename', value=str(mesh.resolve()))
+            bsdf = ET.SubElement(shape, 'bsdf', type='diffuse')
+            ET.SubElement(bsdf, 'rgb', name='reflectance', value=','.join(map(str, CONTEXT_GREY)))
+            context_shown += 1
+    if len(extras['radii']) and not args.no_outline:
+        add_outline(root, extras['radii'], scale, extent * .0025)
     tracker_segments = []
     if args.tracker:
         tracker = r.filter_finite(r.load_tracker_hits(args.tracker, args.event_id, catalog))
@@ -354,7 +401,7 @@ def main():
                 r.add_energy_legend(image, energy_range, 'white', label='Energy (log, shared)')
                 image.save(output)
     settings = vars(args).copy()
-    settings.update(unit_audit=unit_audit, energy_range_GeV=energy_range, tracker_segments=len(tracker_segments), scale=scale, envelope_padding_physical=r.DEFAULT_HIT_RADIUS*scale, groups=records,
+    settings.update(context_showers=context_shown, detector_radii=extras['radii'].tolist(), unit_audit=unit_audit, energy_range_GeV=energy_range, tracker_segments=len(tracker_segments), scale=scale, envelope_padding_physical=r.DEFAULT_HIT_RADIUS*scale, groups=records,
         unassigned_hits=unit_audit['unassigned_hits'], projection='physical XY; same +Z camera as hit render',
         method='One smoothed envelope per boundary_highest_deposited_v1 unit, fitted to central retained fraction by iteratively trimmed ellipsoidal distance; summed unit contributions; joint hit-and-unit energy range')
     (args.output_dir/f'{args.name or "settings"}{"_settings" if args.name else ""}.json').write_text(json.dumps(settings, default=str, indent=2))
